@@ -241,15 +241,16 @@ class GitHubComparisons {
 	constructor(private readonly queryProvider: QueryProvider, private readonly remote: GitHubRemote, private readonly baseOwner: string, private readonly headOwner: string) { }
 
 	expect(base: string, head: string, files: IRawFileChange[], mergeBase: string, headOwner = this.baseOwner) {
-		this.queryProvider.expectOctokitRequest(['repos', 'compareCommits'], [{
+		const params = {
 			repo: this.remote.repositoryName,
 			owner: this.remote.owner,
 			base: `${this.baseOwner}:${base}`,
 			head: `${headOwner}:${head}`,
-		}], {
-			files,
-			merge_base_commit: { sha: mergeBase },
-		});
+		};
+		const response = { files, merge_base_commit: { sha: mergeBase } };
+		// The history checks use the default page size; listing the pull request's files asks for a full page.
+		this.queryProvider.expectOctokitRequest(['repos', 'compareCommits'], [params], response);
+		this.queryProvider.expectOctokitRequest(['repos', 'compareCommits'], [{ ...params, per_page: 100 }], response);
 	}
 
 	expectSinceReview(scenario: Scenario) {
@@ -522,6 +523,7 @@ describe('changesSinceReview', function () {
 
 			assert.deepStrictEqual(fileNames(files), changesWithoutBaseBranch);
 			assert.strictEqual(model.mergeBase, reviewedSha);
+			assert.deepStrictEqual(model.diffRange, { preset: 'sinceLastReview', warning: undefined });
 			assert.ok(showWarningMessage.notCalled);
 		});
 
@@ -536,6 +538,7 @@ describe('changesSinceReview', function () {
 
 			assert.deepStrictEqual(fileNames(files), fileNames(fakeMerge.headFiles));
 			assert.strictEqual(model.mergeBase, headMergeBase);
+			assert.strictEqual(model.diffRange.warning, 'presetUnavailable');
 			assert.ok(showWarningMessage.calledOnce);
 			const [message] = showWarningMessage.firstCall.args;
 			assert.ok(message.includes('src/auth.js, src/config.js'), message);
@@ -552,8 +555,24 @@ describe('changesSinceReview', function () {
 
 			assert.deepStrictEqual(fileNames(files), fileNames(forcePush.headFiles));
 			assert.strictEqual(model.mergeBase, forkPoint);
+			assert.strictEqual(model.diffRange.warning, 'presetUnavailable');
 			assert.ok(showWarningMessage.calledOnce);
 			assert.ok(showWarningMessage.firstCall.args[0].includes('src/auth.js'));
+		});
+
+		it('compares a custom range from its base commit without checking the review history', async function () {
+			const { model, gitHub } = createModel(false);
+			model.setDiffRange({ preset: 'custom', baseSha: 'custom-base-sha' });
+			const changes = [fileChange('src/feature.ts')];
+			gitHub.expect('custom-base-sha', headSha, changes, 'custom-base-sha', model.head!.repositoryCloneUrl.owner);
+			const repository = new LocalTreesRepository(mergedBaseBranch);
+
+			const files = await model.getRawFileChangesInfo(repository);
+
+			assert.deepStrictEqual(files, changes);
+			assert.strictEqual(model.mergeBase, 'custom-base-sha');
+			assert.strictEqual(model.diffRange.warning, undefined);
+			assert.deepStrictEqual(repository.getObjectDetailsCalls, []);
 		});
 
 		it('does not check the history when showing all changes', async function () {

@@ -195,6 +195,7 @@ describe('PullRequestModel', function () {
 			owner: remote.owner,
 			base: `${base.repo.owner}:${baseSha}`,
 			head: `${head.repo.owner}:${head.sha}`,
+			per_page: 100,
 		}], { files, merge_base_commit: { sha: baseSha } });
 		compareWithBase('old-base-sha', [file('old.ts', 'removed'), file('new.ts', 'added')]);
 		compareWithBase('new-base-sha', [file('new.ts', 'renamed', 'old.ts')]);

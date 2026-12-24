@@ -8,10 +8,11 @@ import * as path from 'path';
 import equals from 'fast-deep-equal';
 import gql from 'graphql-tag';
 import * as vscode from 'vscode';
-import { getChangesSinceReview, getChangesSinceReviewUnavailableMessage, UnavailableChangesSinceReview } from './changesSinceReview';
+import { ChangesSinceReview, getChangesSinceReview, getChangesSinceReviewUnavailableMessage, UnavailableChangesSinceReview } from './changesSinceReview';
 import { OctokitCommon } from './common';
 import { ConflictResolutionModel } from './conflictResolutionModel';
 import { CredentialStore } from './credentials';
+import { ALL_CHANGES, DefaultDiffRangePreset, DiffRange, DiffRangeInputs, diffRangeKey, isUnavailableDiffRange, ResolvableDiffRangePreset, resolveDiffRangePreset } from './diffRange';
 import { showEmptyCommitWebview } from './emptyCommitWebview';
 import { FolderRepositoryManager } from './folderRepositoryManager';
 import { GitHubRepository, StackBranchComparison } from './githubRepository';
@@ -107,7 +108,7 @@ import { GitChangeType, InMemFileChange, SlimFileChange } from '../common/file';
 import { GitHubRef } from '../common/githubRef';
 import Logger from '../common/logger';
 import { Remote } from '../common/remote';
-import { DEFAULT_MERGE_METHOD, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
+import { DEFAULT_DIFF_RANGE, DEFAULT_MERGE_METHOD, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import { ITelemetry } from '../common/telemetry';
 import { ClosedEvent, EventType, ReviewEvent, ReviewResolveInfo, TimelineEvent } from '../common/timelineEvent';
 import { resolvePath, Schemes, toGitHubCommitUri, toPRUri, toReviewUri } from '../common/uri';
@@ -182,7 +183,14 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	public suggestedReviewers?: ISuggestedReviewer[];
 	public hasChangesSinceLastReview?: boolean;
 	public closingIssues: IssueReference[] = [];
-	private _showChangesSinceReview: boolean;
+	private _diffRange: DiffRange;
+	/**
+	 * The base commit resolved for a review-data based preset, keyed by the range it was resolved for.
+	 * Kept off the range itself so that resolving does not look like a range change to observers.
+	 */
+	private _resolvedPresetBase?: { key: string; baseSha: string | undefined };
+	/** Incremented whenever the range changes so that in-flight file change requests can detect that they are stale. */
+	private _diffRangeGeneration = 0;
 	private _hasPendingReview: boolean = false;
 	private _onDidChangePendingReviewState: vscode.EventEmitter<boolean> = this._register(new vscode.EventEmitter<boolean>());
 	public onDidChangePendingReviewState = this._onDidChangePendingReviewState.event;
@@ -226,7 +234,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 
 		this.isActive = !!isActive;
 
-		this._showChangesSinceReview = false;
+		this._diffRange = PullRequestModel.defaultDiffRange();
 
 		this.update(item);
 	}
@@ -262,16 +270,65 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 	}
 
-	public get showChangesSinceReview() {
-		return this._showChangesSinceReview;
+	private static _defaultDiffRange: DiffRange | undefined;
+
+	/**
+	 * The range from the `defaultDiffRange` setting. Cached because a model is created for every listed pull request.
+	 */
+	private static defaultDiffRange(): DiffRange {
+		if (!PullRequestModel._defaultDiffRange) {
+			const preset = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<DefaultDiffRangePreset>(DEFAULT_DIFF_RANGE, 'all');
+			PullRequestModel._defaultDiffRange = preset === 'sinceLastReview' || preset === 'sinceEarliestUnresolvedThread' ? { preset } : ALL_CHANGES;
+		}
+		return PullRequestModel._defaultDiffRange;
+	}
+
+	/**
+	 * Keeps the cached `defaultDiffRange` setting up to date. Call once during activation.
+	 */
+	public static registerSettingsListener(): vscode.Disposable {
+		return vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${DEFAULT_DIFF_RANGE}`)) {
+				PullRequestModel._defaultDiffRange = undefined;
+			}
+		});
+	}
+
+	/**
+	 * The commit range used when listing the changed files of this pull request and when opening their diffs.
+	 */
+	public get diffRange(): DiffRange {
+		return this._diffRange;
+	}
+
+	/**
+	 * The commit shown as the right side of file diffs: the selected head commit, or the pull request head.
+	 */
+	public get effectiveHeadSha(): string | undefined {
+		return this._diffRange.headSha ?? this.head?.sha;
+	}
+
+	public setDiffRange(range: DiffRange): void {
+		if (diffRangeKey(range) === diffRangeKey(this._diffRange)) {
+			return;
+		}
+		this._diffRange = range;
+		this._resolvedPresetBase = undefined;
+		this._diffRangeGeneration++;
+		this._fileChanges.clear();
+		this._rawFileChangesCache = undefined;
+		this._onDidChangeChangesSinceReview.fire();
+	}
+
+	/**
+	 * Whether the "since my last review" range is selected. Kept for the existing menus and the overview webview.
+	 */
+	public get showChangesSinceReview(): boolean {
+		return this._diffRange.preset === 'sinceLastReview';
 	}
 
 	public set showChangesSinceReview(isChangesSinceReview: boolean) {
-		if (this._showChangesSinceReview !== isChangesSinceReview) {
-			this._showChangesSinceReview = isChangesSinceReview;
-			this._fileChanges.clear();
-			this._onDidChangeChangesSinceReview.fire();
-		}
+		this.setDiffRange(isChangesSinceReview ? { preset: 'sinceLastReview' } : ALL_CHANGES);
 	}
 
 	get comments(): readonly IComment[] {
@@ -2254,6 +2311,42 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	}
 
 	/**
+	 * Resolves the base commit of a review-data based diff range preset and caches it for the current range.
+	 * Returns `undefined`, and records a warning on the range, when the preset has no candidate commit.
+	 */
+	private async resolvePresetBaseSha(preset: ResolvableDiffRangePreset, latestReviewSha: string | undefined): Promise<string | undefined> {
+		const range = this._diffRange;
+		const key = diffRangeKey(range);
+		if (this._resolvedPresetBase?.key === key) {
+			return this._resolvedPresetBase.baseSha;
+		}
+		try {
+			const [threads, viewer] = await Promise.all([
+				this.reviewThreadsCacheReady ? this.reviewThreadsCache : this.initializeReviewThreadCache(),
+				this.githubRepository.getAuthenticatedUser(),
+			]);
+			const inputs: DiffRangeInputs = { threads, latestReviewSha, viewerLogin: viewer.login, commits: [], headSha: this.head!.sha };
+			const resolution = resolveDiffRangePreset(preset, inputs);
+			if (diffRangeKey(this._diffRange) !== key) {
+				// The range changed while we were resolving; the caller will be invoked again for the new range.
+				return undefined;
+			}
+			if (isUnavailableDiffRange(resolution)) {
+				Logger.appendLine(`Diff range preset ${preset} is unavailable for PR #${this.number}: ${resolution.unavailable}`, PullRequestModel.ID);
+				this._diffRange = { ...this._diffRange, warning: 'presetUnavailable' };
+				this._resolvedPresetBase = { key, baseSha: undefined };
+				return undefined;
+			}
+			this._diffRange = { ...this._diffRange, warning: resolution.warning };
+			this._resolvedPresetBase = { key, baseSha: resolution.baseSha };
+			return resolution.baseSha;
+		} catch (e) {
+			Logger.error(`Failed to resolve diff range preset ${preset} for PR #${this.number}: ${formatError(e)}`, PullRequestModel.ID);
+			return undefined;
+		}
+	}
+
+	/**
 	 * List the changed files in a pull request.
 	 * @param repository The local repository, used to check the changes since the last review exactly and with fewer API calls.
 	 */
@@ -2262,6 +2355,16 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 
 		const githubRepository = this.githubRepository;
 		const { octokit, remote } = await githubRepository.ensure();
+		const generation = this._diffRangeGeneration;
+		// The diff range may change while the compare request is in flight. A stale response must not
+		// overwrite the merge base or the caches, so fetch again for the new range instead.
+		const refetchIfRangeChanged = (): Promise<IRawFileChange[]> | undefined => {
+			if (generation !== this._diffRangeGeneration) {
+				Logger.debug(`Diff range of PR #${this.number} changed while fetching file changes, fetching again`, PullRequestModel.ID);
+				return this.getRawFileChangesInfo(repository);
+			}
+			return undefined;
+		};
 
 		if (!this.base) {
 			Logger.appendLine('No base branch found for PR, fetching it now', PullRequestModel.ID);
@@ -2279,18 +2382,37 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		const oldHasChangesSinceReview = this.hasChangesSinceLastReview;
 		this.hasChangesSinceLastReview = latestReview !== undefined && this.head?.sha !== latestReview.sha;
 
-		const isComparingWithReview = this._showChangesSinceReview && this.hasChangesSinceLastReview && latestReview !== undefined;
-		if (isComparingWithReview) {
-			compareWithBaseRef = latestReview.sha;
+		const range = this._diffRange;
+		const isComparingWithReview = range.preset === 'sinceLastReview' && this.hasChangesSinceLastReview && latestReview !== undefined;
+		switch (range.preset) {
+			case 'sinceLastReview':
+				if (isComparingWithReview) {
+					compareWithBaseRef = latestReview.sha;
+				}
+				break;
+			case 'custom':
+				compareWithBaseRef = range.baseSha ?? this.base.sha;
+				break;
+			case 'sinceLastComment':
+			case 'sinceEarliestUnresolvedThread':
+				compareWithBaseRef = range.baseSha ?? (await this.resolvePresetBaseSha(range.preset, latestReview?.sha)) ?? this.base.sha;
+				break;
 		}
+		const isWholePullRequest = compareWithBaseRef === this.base.sha && !range.headSha;
+		// Resolving a preset may have recorded a warning on the range.
+		const resolvedRange = this._diffRange;
 
-		if (this.item.merged) {
+		if (this.item.merged && isWholePullRequest) {
 			Logger.appendLine('PR is merged, fetching all file changes', PullRequestModel.ID);
 			const response = await restPaginate<typeof octokit.api.pulls.listFiles, IRawFileChange>(octokit.api.pulls.listFiles, {
 				repo: remote.repositoryName,
 				owner: remote.owner,
 				pull_number: this.number,
 			});
+			const refetched = refetchIfRangeChanged();
+			if (refetched) {
+				return refetched;
+			}
 
 			// Use the original base to compare against for merged PRs
 			this.mergeBase = this.base.sha;
@@ -2299,9 +2421,10 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 
 		Logger.debug(`Comparing commits for ${remote.owner}/${remote.repositoryName} with base ${this.base.repositoryCloneUrl.owner}:${compareWithBaseRef} and head ${this.head!.repositoryCloneUrl.owner}:${this.head!.sha}`, PullRequestModel.ID);
-		let { files, mergeBaseSha } = await compareCommits(remote, octokit, this.base, this.head!, compareWithBaseRef, this.number, PullRequestModel.ID);
+		let { files, mergeBaseSha } = await compareCommits(remote, octokit, this.base, this.head!, compareWithBaseRef, this.number, PullRequestModel.ID, isWholePullRequest);
+		let changesSinceReview: ChangesSinceReview | undefined;
 		if (isComparingWithReview) {
-			const changesSinceReview = await getChangesSinceReview(files, mergeBaseSha, {
+			changesSinceReview = await getChangesSinceReview(files, mergeBaseSha, {
 				remote,
 				octokit,
 				base: this.base,
@@ -2313,13 +2436,28 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 			if (changesSinceReview.kind === 'available') {
 				files = changesSinceReview.files;
 			} else {
-				this.warnChangesSinceReviewUnavailable(changesSinceReview, compareWithBaseRef);
 				({ files, mergeBaseSha } = await compareCommits(remote, octokit, this.base, this.head!, this.base.sha, this.number, PullRequestModel.ID));
 			}
 		}
+		const refetched = refetchIfRangeChanged();
+		if (refetched) {
+			return refetched;
+		}
 		this.mergeBase = mergeBaseSha;
 
-		if (oldHasChangesSinceReview !== undefined && oldHasChangesSinceReview !== this.hasChangesSinceLastReview && this.hasChangesSinceLastReview && this._showChangesSinceReview) {
+		if (changesSinceReview) {
+			// An unavailable comparison was replaced with all changes above, so the range label must say so.
+			if (changesSinceReview.kind === 'unavailable') {
+				this.warnChangesSinceReviewUnavailable(changesSinceReview, compareWithBaseRef);
+			}
+			this._diffRange = { ...this._diffRange, warning: changesSinceReview.kind === 'unavailable' ? 'presetUnavailable' : undefined };
+		} else if (!isWholePullRequest && mergeBaseSha !== compareWithBaseRef && this._diffRange === resolvedRange) {
+			// The selected base is not an ancestor of the head (for example after a force push), so GitHub compared from the merge base.
+			Logger.appendLine(`Selected diff range base ${compareWithBaseRef} is not an ancestor of the head; comparing from merge base ${mergeBaseSha}`, PullRequestModel.ID);
+			this._diffRange = { ...resolvedRange, warning: 'baseNotAncestor' };
+		}
+
+		if (oldHasChangesSinceReview !== undefined && oldHasChangesSinceReview !== this.hasChangesSinceLastReview && this.hasChangesSinceLastReview && this.showChangesSinceReview) {
 			this._onDidChangeChangesSinceReview.fire();
 		}
 
