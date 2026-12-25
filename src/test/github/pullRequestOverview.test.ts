@@ -1423,6 +1423,43 @@ describe('PullRequestOverview', function () {
 			assert.strictEqual(messages.filter(message => message.command === 'pr.initialize').pop()?.pullrequest?.body, 'Edited on GitHub');
 		});
 
+		it('polls once while the user rapidly switches windows', async function () {
+			const clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+			const windowStateChanged = new vscode.EventEmitter<vscode.WindowState>();
+			context.subscriptions.push(windowStateChanged);
+			sinon.stub(vscode.window, 'state').get(() => ({ focused: true, active: true }));
+			sinon.stub(vscode.window, 'onDidChangeWindowState').callsFake(windowStateChanged.event);
+			const getLastUpdateTime = sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since => since);
+			const getStatusChecks = prModel.getStatusChecks as SinonStub;
+			await openPanel();
+			getStatusChecks.resetHistory();
+			getMergeability.resetHistory();
+			const switchWindows = async (times: number) => {
+				for (let i = 0; i < times; i++) {
+					windowStateChanged.fire({ focused: false, active: false });
+					windowStateChanged.fire({ focused: true, active: true });
+					await new Promise(resolve => setImmediate(resolve));
+					clock.tick(1000);
+				}
+			};
+
+			await switchWindows(10);
+			sinon.assert.calledOnce(getLastUpdateTime);
+			sinon.assert.calledOnce(getStatusChecks);
+			sinon.assert.calledOnce(getMergeability);
+
+			// The poll at the regular interval counts too.
+			clock.tick(pollInterval - 10_000);
+			await new Promise(resolve => setImmediate(resolve));
+			sinon.assert.calledTwice(getLastUpdateTime);
+			await switchWindows(5);
+			sinon.assert.calledTwice(getLastUpdateTime);
+
+			clock.tick(30_000);
+			await switchWindows(5);
+			sinon.assert.calledThrice(getLastUpdateTime);
+		});
+
 		it('looks for an update again when it could not be loaded', async function () {
 			const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 			sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since => new Date(Math.max(since.getTime(), Date.now() + 60_000)));
@@ -3765,7 +3802,7 @@ describe('PullRequestOverview', function () {
 	describe('approveWorkflowRuns', function () {
 		let panel: TestPullRequestOverviewPanel;
 		let services: ReturnType<typeof stubPanelServices>;
-		let statusChecks: SinonStub<[], Promise<[PullRequestChecks | null, PullRequestReviewRequirement | null]>>;
+		let statusChecks: SinonStub<[since?: number], Promise<[PullRequestChecks | null, PullRequestReviewRequirement | null]>>;
 		const refreshed: PullRequestChecks = { state: CheckState.Pending, statuses: [] };
 
 		function approval(runId: number) {

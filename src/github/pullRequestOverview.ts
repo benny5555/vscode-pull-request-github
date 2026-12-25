@@ -62,6 +62,7 @@ import { EventType, ReviewEvent, SessionLinkInfo, TimelineEvent } from '../commo
 import { toOpenIssueWebviewUri, toOpenPullRequestWebviewUri } from '../common/uri';
 import { asPromise, formatError } from '../common/utils';
 import { IRequestMessage, PULL_REQUEST_OVERVIEW_VIEW_TYPE } from '../common/webview';
+import { REFRESH_COOLDOWN_MS } from '../common/windowFocus';
 import { PULL_REQUEST_DESCRIPTION_COLLAPSED } from '../extensionState';
 import { toCheckRunLogUri } from '../view/checkRunLogContentProvider';
 import { getGitHubCommitFileSystemProvider } from '../view/githubFileContentProvider';
@@ -562,7 +563,8 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 	protected override async refreshUntrackedChanges(item: PullRequestModel): Promise<void> {
 		const updateSequence = this._updateSequence;
 		const [[status, reviewRequirement]] = await Promise.all([
-			item.getStatusChecks(),
+			// The Pull Requests view may just have requested them.
+			item.getStatusChecks(Date.now() - Math.min(this.getRefreshInterval() * 1000 / 2, REFRESH_COOLDOWN_MS)),
 			// The model reports a change, which refreshes the branch status and the stack.
 			item.getMergeability(),
 		]);

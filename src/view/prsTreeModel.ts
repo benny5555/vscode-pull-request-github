@@ -13,6 +13,7 @@ import { DEV_MODE, PR_SETTINGS_NAMESPACE } from '../common/settingKeys';
 import { getReviewMode } from '../common/settingsUtils';
 import { ITelemetry } from '../common/telemetry';
 import { createPRNodeIdentifier } from '../common/uri';
+import { REFRESH_COOLDOWN_MS } from '../common/windowFocus';
 import { FolderRepositoryManager, ItemsResponseResult } from '../github/folderRepositoryManager';
 import { PullRequestChangeEvent } from '../github/githubRepository';
 import { CheckState, PRType, PullRequestChecks, PullRequestReviewRequirement } from '../github/interface';
@@ -62,6 +63,10 @@ export class PrsTreeModel extends Disposable {
 	private readonly _getAllPullRequestsLocks = new WeakMap<FolderRepositoryManager, Promise<void>>();
 	/** Changes with every invalidation, so that a fetch can tell whether its response was invalidated while it was in flight. */
 	private _cacheGeneration: number = 0;
+	private _refreshedAt: number = -Infinity;
+	private _runningFetches: number = 0;
+	/** Checks that were requested before this time are out of date. */
+	private _checksSince: number = -Infinity;
 	private _sentNoRepoTelemetry: boolean = false;
 
 	public readonly copilotStateModel: CopilotStateModel;
@@ -200,8 +205,39 @@ export class PrsTreeModel extends Disposable {
 		return this._queriedPullRequests.get(identifier);
 	}
 
-	public forceClearCache(silent: boolean = false) {
+	/** How long ago all of the cached queries were last cleared to fetch them again, in milliseconds. */
+	public get timeSinceRefresh(): number {
+		return Date.now() - this._refreshedAt;
+	}
+
+	/** Whether a query or the checks of its pull requests are being fetched. */
+	public get isFetching(): boolean {
+		return this._runningFetches > 0;
+	}
+
+	private async _trackFetch<T>(fetch: Promise<T>): Promise<T> {
+		this._runningFetches++;
+		try {
+			return await fetch;
+		} finally {
+			this._runningFetches--;
+		}
+	}
+
+	/** Refreshes the queries for a user who comes back to the window, unless that is already happening or just happened. */
+	public refreshOnFocus(): void {
+		if (!this.isFetching && this.timeSinceRefresh >= REFRESH_COOLDOWN_MS) {
+			this.clearCache();
+		}
+	}
+
+	/**
+	 * @param checksSince Checks that were requested by another view since this time don't have to be requested again.
+	 */
+	public forceClearCache(silent: boolean = false, checksSince: number = Date.now()) {
 		this._cacheGeneration++;
+		this._refreshedAt = Date.now();
+		this._checksSince = checksSince;
 		this._cachedPRs.clear();
 		this._allCachedPRs.clear();
 		if (!silent) {
@@ -222,6 +258,7 @@ export class PrsTreeModel extends Disposable {
 		}
 
 		this._cacheGeneration++;
+		this._refreshedAt = Date.now();
 		// Instead of clearing the entire cache, mark each cached query as requiring refresh.
 		for (const queries of this._cachedPRs.values()) {
 			for (const [, cachedPRs] of queries.entries()) {
@@ -252,10 +289,12 @@ export class PrsTreeModel extends Disposable {
 		// or even GitHub's secondary rate limit. If there are more than 100 PRs,
 		// chunk them into 100s.
 		let checks: [PullRequestChecks | null, PullRequestReviewRequirement | null][] = [];
+		// A pull request can be in several queries, and its overview polls the checks too.
+		const checksSince = Math.max(this._checksSince, Date.now() - REFRESH_COOLDOWN_MS);
 		for (let i = 0; i < pullRequests.length; i += 100) {
 			const sliceEnd = (i + 100 < pullRequests.length) ? i + 100 : pullRequests.length;
 			checks.push(...await Promise.all(pullRequests.slice(i, sliceEnd).map(pullRequest => {
-				return pullRequest.getStatusChecks();
+				return pullRequest.getStatusChecks(checksSince);
 			})));
 		}
 
@@ -332,7 +371,7 @@ export class PrsTreeModel extends Disposable {
 		*/
 		this._telemetry.sendTelemetryEvent('pr.expand.local');
 		// Don't await this._getChecks. It fires an event that will be listened to.
-		this._getChecks(prs);
+		this._trackFetch(this._getChecks(prs));
 		this.hasLoaded = true;
 		return { hasMorePages: false, hasUnsearchedRepositories: false, items: prs };
 	}
@@ -400,11 +439,11 @@ export class PrsTreeModel extends Disposable {
 				return cachedPRs.items;
 			}
 
-			const prs = await folderRepoManager.getPullRequests(
+			const prs = await this._trackFetch(folderRepoManager.getPullRequests(
 				PRType.Query,
 				{ fetchNextPage, fetchOnePagePerRepo },
 				query,
-			);
+			));
 			if (previousPages) {
 				prs.items = previousPages.items.items.concat(prs.items);
 			}
@@ -417,7 +456,7 @@ export class PrsTreeModel extends Disposable {
 			*/
 			this._telemetry.sendTelemetryEvent('pr.expand.query');
 			// Don't await this._getChecks. It fires an event that will be listened to.
-			this._getChecks(prs.items);
+			this._trackFetch(this._getChecks(prs.items));
 			this.hasLoaded = true;
 			return prs;
 		} catch (error) {
@@ -451,10 +490,10 @@ export class PrsTreeModel extends Disposable {
 				return allCache.items;
 			}
 
-			const prs = await folderRepoManager.getPullRequests(
+			const prs = await this._trackFetch(folderRepoManager.getPullRequests(
 				PRType.All,
 				{ fetchNextPage }
-			);
+			));
 			if (fetchNextPage) {
 				prs.items = allCache?.items.items.concat(prs.items) ?? prs.items;
 			}
@@ -469,7 +508,7 @@ export class PrsTreeModel extends Disposable {
 			*/
 			this._telemetry.sendTelemetryEvent('pr.expand.all');
 			// Don't await this._getChecks. It fires an event that will be listened to.
-			this._getChecks(prs.items);
+			this._trackFetch(this._getChecks(prs.items));
 			this.hasLoaded = true;
 			return prs;
 		} finally {

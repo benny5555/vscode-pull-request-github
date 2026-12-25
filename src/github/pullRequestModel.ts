@@ -377,6 +377,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 		if (this.head && item.head && (this.head.ref !== item.head.ref || this.head.sha !== item.head.sha)) {
 			changes.head = true;
+			this._statusChecks = undefined;
 		}
 		if (this.item.mergeable !== item.mergeable) {
 			changes.mergeability = true;
@@ -1820,11 +1821,26 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		return schema.LatestUpdates;
 	}
 
+	private _statusChecks: { requestedAt: number; result: Promise<[PullRequestChecks | null, PullRequestReviewRequirement | null]> } | undefined;
 	/**
 	 * Get the status checks of the pull request, those for the last commit.
+	 * @param since Reuses the checks when they were requested at or after this time, for views that refresh in the background
+	 * around the same time. The checks are always requested by default.
 	 */
-	async getStatusChecks(): Promise<[PullRequestChecks | null, PullRequestReviewRequirement | null]> {
-		return this.githubRepository.getStatusChecks(this.number);
+	async getStatusChecks(since: number = Infinity): Promise<[PullRequestChecks | null, PullRequestReviewRequirement | null]> {
+		if (this._statusChecks && this._statusChecks.requestedAt >= since) {
+			return this._statusChecks.result;
+		}
+		const request = { requestedAt: Date.now(), result: this.githubRepository.getStatusChecks(this.number) };
+		this._statusChecks = request;
+		try {
+			return await request.result;
+		} catch (e) {
+			if (this._statusChecks === request) {
+				this._statusChecks = undefined;
+			}
+			throw e;
+		}
 	}
 
 	async getStack(): Promise<PullRequestStack | undefined> {

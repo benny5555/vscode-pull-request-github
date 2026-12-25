@@ -18,7 +18,7 @@ import { AUTO_REFRESH_QUERIES, FILE_LIST_LAYOUT, GITHUB_ENTERPRISE, PR_SETTINGS_
 import { ITelemetry } from '../common/telemetry';
 import { createPRNodeIdentifier } from '../common/uri';
 import { formatError } from '../common/utils';
-import { onDidFocusWindow } from '../common/windowFocus';
+import { onDidFocusWindow, REFRESH_COOLDOWN_MS } from '../common/windowFocus';
 import { EXTENSION_ID } from '../constants';
 import { FolderRepositoryManager, ReposManagerState } from '../github/folderRepositoryManager';
 import { PullRequestChangeEvent } from '../github/githubRepository';
@@ -125,7 +125,7 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 	private _initialized: boolean = false;
 	private _notificationsProvider?: NotificationsManager;
 	private _notificationClearTimeout: NodeJS.Timeout | undefined;
-	private _autoRefreshInterval: ReturnType<typeof setInterval> | undefined;
+	private _autoRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
 
 	get view(): vscode.TreeView<TreeNode> {
 		return this._view;
@@ -186,7 +186,7 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 
 		this._register({
 			dispose: () => {
-				clearInterval(this._autoRefreshInterval);
+				clearTimeout(this._autoRefreshTimeout);
 				if (this._notificationClearTimeout) {
 					clearTimeout(this._notificationClearTimeout);
 					this._notificationClearTimeout = undefined;
@@ -256,7 +256,7 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 		}));
 		this.updateAutoRefresh();
 		// Pull requests are often merged or closed in the browser or a terminal, which the user comes back from.
-		this._register(onDidFocusWindow(() => this.prsTreeModel.clearCache()));
+		this._register(onDidFocusWindow(() => this.prsTreeModel.refreshOnFocus()));
 		this._register(vscode.workspace.onDidGrantWorkspaceTrust(() => this.refreshAll()));
 
 		this._register(this._view.onDidChangeCheckboxState(e => TreeUtils.processCheckboxUpdates(e, [])));
@@ -270,12 +270,25 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 	}
 
 	private updateAutoRefresh(): void {
-		clearInterval(this._autoRefreshInterval);
-		this._autoRefreshInterval = undefined;
+		clearTimeout(this._autoRefreshTimeout);
+		this._autoRefreshTimeout = undefined;
 		const interval = vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<number>(AUTO_REFRESH_QUERIES, 0);
 		if (Number.isFinite(interval) && interval > 0) {
-			this._autoRefreshInterval = setInterval(() => this.prsTreeModel.forceClearCache(), Math.min(interval * 1000, 2147483647));
+			this.scheduleAutoRefresh(Math.min(interval * 1000, 2147483647));
 		}
+	}
+
+	private scheduleAutoRefresh(interval: number, delay: number = interval): void {
+		this._autoRefreshTimeout = setTimeout(() => {
+			// The interval starts again after any other refresh, such as when the window gains focus.
+			const remaining = this.prsTreeModel.isFetching ? Math.min(interval, REFRESH_COOLDOWN_MS) : interval - this.prsTreeModel.timeSinceRefresh;
+			if (remaining > 0) {
+				this.scheduleAutoRefresh(interval, remaining);
+				return;
+			}
+			this.prsTreeModel.forceClearCache(false, Date.now() - Math.min(interval / 2, REFRESH_COOLDOWN_MS));
+			this.scheduleAutoRefresh(interval);
+		}, delay);
 	}
 
 	private async addSelectedPullRequestsToStack(clicked: PRNode, selected: TreeNode[] | undefined): Promise<void> {

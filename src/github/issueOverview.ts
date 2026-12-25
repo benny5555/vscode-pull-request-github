@@ -28,7 +28,7 @@ import { CommentEvent, EventType, ReviewStateValue, TimelineEvent } from '../com
 import { asPromise, formatError } from '../common/utils';
 import { generateUuid } from '../common/uuid';
 import { IRequestMessage, WebviewBase } from '../common/webview';
-import { onDidFocusWindow } from '../common/windowFocus';
+import { onDidFocusWindow, REFRESH_COOLDOWN_MS } from '../common/windowFocus';
 import { ISSUE_DESCRIPTION_COLLAPSED } from '../extensionState';
 
 export function panelKey(owner: string, repo: string, number: number): string {
@@ -253,7 +253,11 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 		this._register(this._panel.onDidChangeViewState(e => this.onDidChangeViewState(e)));
 		this.pollForUpdates(true);
 		// The item is often changed in the browser or a terminal, which the user comes back from.
-		this._register(onDidFocusWindow(() => this.pollForUpdates(this._panel.visible, true)));
+		this._register(onDidFocusWindow(() => {
+			if (!this._runningPolls && Date.now() - this._polledAt >= REFRESH_COOLDOWN_MS) {
+				this.pollForUpdates(this._panel.visible, true);
+			}
+		}));
 		this._register(vscode.workspace.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration(`${PR_SETTINGS_NAMESPACE}.${WEBVIEW_REFRESH_INTERVAL}`)) {
 				this.pollForUpdates(this._panel.visible, true);
@@ -263,7 +267,7 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 
 	}
 
-	private getRefreshInterval(): number {
+	protected getRefreshInterval(): number {
 		return vscode.workspace.getConfiguration().get<number>(`${PR_SETTINGS_NAMESPACE}.${WEBVIEW_REFRESH_INTERVAL}`) || 60;
 	}
 
@@ -275,6 +279,8 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 
 	private timeout: NodeJS.Timeout | undefined = undefined;
 	private lastRefreshTime: Date | undefined;
+	private _polledAt: number = -Infinity;
+	private _runningPolls: number = 0;
 	private pollForUpdates(isVisible: boolean, refreshImmediately: boolean = false): void {
 		clearTimeout(this.timeout);
 		if (this.isDisposed) {
@@ -285,6 +291,8 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 			if (!item || !this.lastRefreshTime || this.isDisposed || !this._panel.visible) {
 				return;
 			}
+			this._polledAt = Date.now();
+			this._runningPolls++;
 			try {
 				const previousRefreshTime = this.lastRefreshTime;
 				const lastRefreshTime = await item.getLastUpdateTime(previousRefreshTime);
@@ -298,6 +306,8 @@ export class IssueOverviewPanel<TItem extends IssueModel = IssueModel> extends W
 				}
 			} catch (error) {
 				Logger.error(`Failed to poll overview updates: ${formatError(error)}`, IssueOverviewPanel.ID);
+			} finally {
+				this._runningPolls--;
 			}
 		};
 
