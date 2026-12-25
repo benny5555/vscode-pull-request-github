@@ -1383,6 +1383,109 @@ describe('PullRequestOverview', function () {
 			assert.strictEqual(messages.some(message => message.command === 'pr.initialize'), false);
 		});
 
+		it('refreshes the checks and mergeability of an unchanged PR when polling', async function () {
+			const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since => since);
+			const getStatusChecks = prModel.getStatusChecks as SinonStub;
+			getStatusChecks.resolves([{ state: CheckState.Pending, statuses: [] }, null]);
+			await openPanel();
+			messages.length = 0;
+			getMergeability.resetHistory();
+			getStatusChecks.resolves([{ state: CheckState.Success, statuses: [] }, null]);
+
+			clock.tick(pollInterval);
+			await new Promise(resolve => setImmediate(resolve));
+
+			assert.deepStrictEqual(messages.filter(message => message.command === 'pr.update').map(message => message.pullrequest),
+				[{ status: { state: CheckState.Success, statuses: [] }, reviewRequirement: null }]);
+			sinon.assert.calledOnce(getMergeability);
+		});
+
+		it('looks for updates as soon as the window gains focus', async function () {
+			sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			const windowStateChanged = new vscode.EventEmitter<vscode.WindowState>();
+			context.subscriptions.push(windowStateChanged);
+			sinon.stub(vscode.window, 'state').get(() => ({ focused: true, active: true }));
+			sinon.stub(vscode.window, 'onDidChangeWindowState').callsFake(windowStateChanged.event);
+			const getLastUpdateTime = sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since => new Date(since.getTime() + 1000));
+			sinon.stub(pullRequestManager, 'resolvePullRequest').callsFake(async () => {
+				prModel.update({ ...prModel.item, body: 'Edited on GitHub', bodyHTML: '<p>Edited on GitHub</p>' });
+				return prModel;
+			});
+			await openPanel();
+
+			windowStateChanged.fire({ focused: false, active: false });
+			sinon.assert.notCalled(getLastUpdateTime);
+			windowStateChanged.fire({ focused: true, active: true });
+			await new Promise(resolve => setImmediate(resolve));
+
+			sinon.assert.calledOnce(getLastUpdateTime);
+			assert.strictEqual(messages.filter(message => message.command === 'pr.initialize').pop()?.pullrequest?.body, 'Edited on GitHub');
+		});
+
+		it('looks for an update again when it could not be loaded', async function () {
+			const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			sinon.stub(prModel, 'getLastUpdateTime').callsFake(async since => new Date(Math.max(since.getTime(), Date.now() + 60_000)));
+			const showError = sinon.stub(vscode.window, 'showErrorMessage').resolves(undefined);
+			const resolvePullRequest = sinon.stub(pullRequestManager, 'resolvePullRequest');
+			resolvePullRequest.onFirstCall().resolves(undefined);
+			resolvePullRequest.resolves(prModel);
+			await openPanel();
+			messages.length = 0;
+
+			clock.tick(pollInterval);
+			await new Promise(resolve => setImmediate(resolve));
+			assert.strictEqual(messages.some(message => message.command === 'pr.initialize'), false);
+			sinon.assert.calledOnce(showError);
+			clock.tick(pollInterval);
+			await new Promise(resolve => setImmediate(resolve));
+
+			assert.strictEqual(messages.some(message => message.command === 'pr.initialize'), true);
+		});
+
+		it('shows a title and description that another view loaded without loading the PR again', async function () {
+			await openPanel();
+			const resolvePullRequest = sinon.stub(pullRequestManager, 'resolvePullRequest').resolves(prModel);
+			messages.length = 0;
+
+			prModel.update({ ...prModel.item, title: 'New title', titleHTML: 'New title', body: 'New body', bodyHTML: '<p>New body</p>' });
+			await new Promise(resolve => setImmediate(resolve));
+
+			assert.deepStrictEqual(messages.find(message => message.pullrequest?.body !== undefined),
+				{ command: 'pr.update', pullrequest: { title: 'New title', titleHTML: 'New title', body: 'New body', bodyHTML: '<p>New body</p>' } });
+			assert.strictEqual(webviewPanel.title, '#1000 New title');
+			sinon.assert.notCalled(resolvePullRequest);
+		});
+
+		it('loads the PR when opened from a list that is out of date, with a preview until it is loaded', async function () {
+			sinon.stub(vscode.window, 'createWebviewPanel').returns(webviewPanel);
+			let load!: () => void;
+			const resolvePullRequest = sinon.stub(pullRequestManager, 'resolvePullRequest').callsFake(() => new Promise(resolve => load = () => {
+				prModel.update({ ...prModel.item, title: 'Title on GitHub', titleHTML: 'Title on GitHub' });
+				resolve(prModel);
+			}));
+
+			const opening = openDescription(telemetry, prModel, undefined, pullRequestManager, false);
+			onDidReceiveMessage.fire({ command: 'ready' });
+			await new Promise(resolve => setImmediate(resolve));
+			assert.strictEqual(messages.find(message => message.command === 'pr.preview')?.pullrequest?.title, preview.title);
+			assert.strictEqual(messages.some(message => message.command === 'pr.initialize'), false);
+			load();
+			await opening;
+
+			assert.strictEqual(messages.find(message => message.command === 'pr.initialize')?.pullrequest?.title, 'Title on GitHub');
+			assert.deepStrictEqual(resolvePullRequest.args, [[remote.owner, remote.repositoryName, 1000, false, 'overview']]);
+		});
+
+		it('closes a new panel when the PR cannot be loaded', async function () {
+			sinon.stub(vscode.window, 'createWebviewPanel').returns(webviewPanel);
+			sinon.stub(pullRequestManager, 'resolvePullRequest').resolves(undefined);
+
+			await assert.rejects(openDescription(telemetry, prModel, undefined, pullRequestManager, false), /Failed to resolve Pull Request #1000/);
+
+			assert.strictEqual(PullRequestOverviewPanel.findPanel(remote.owner, remote.repositoryName, 1000), undefined);
+		});
+
 		it('skips polling a pending model and resumes once the PR is available', async function () {
 			const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 			const getLastUpdateTime = sinon.stub(prModel, 'getLastUpdateTime').resolves(new Date(0));

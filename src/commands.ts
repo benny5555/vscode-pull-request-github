@@ -97,7 +97,8 @@ export async function openDescription(
 	};
 	// Create and show a new webview
 	if (issue instanceof PullRequestModel) {
-		await PullRequestOverviewPanel.createOrShow(telemetry, folderManager.context.extensionUri, folderManager, identity, issue, undefined, preserveFocus);
+		// The model can be as old as the list it was opened from, so the panel loads the pull request itself.
+		await PullRequestOverviewPanel.createOrShow(telemetry, folderManager.context.extensionUri, folderManager, identity, undefined, undefined, preserveFocus);
 	} else {
 		await IssueOverviewPanel.createOrShow(telemetry, folderManager.context.extensionUri, folderManager, identity, issue);
 		/* __GDPR__
@@ -1218,7 +1219,7 @@ export function registerCommands(
 				number: pullRequest.number
 			};
 			// Create and show a new webview
-			PullRequestOverviewPanel.createOrShow(telemetry, context.extensionUri, folderManager, identity, pullRequest, true);
+			PullRequestOverviewPanel.createOrShow(telemetry, context.extensionUri, folderManager, identity, undefined, true);
 
 			/* __GDPR__
 			"pr.openDescriptionToTheSide" : {}

@@ -369,6 +369,9 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				} else if (e.title || e.base || e.head || e.mergeability || e.mergeQueue) {
 					void this.refreshStack();
 				}
+				if (e.title || e.body) {
+					void this.refreshDescription();
+				}
 				if (e.base || e.head || e.mergeability) {
 					void this.refreshBranchStatus(!!(e.base || e.head));
 				}
@@ -530,6 +533,46 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		} catch (error) {
 			Logger.error(`Failed to refresh branch status: ${formatError(error)}`, PullRequestOverviewPanel.ID);
 		}
+	}
+
+	/** Shows the model's title and description, which other views and editing load without reloading this panel. */
+	private async refreshDescription(): Promise<void> {
+		const item = this._item;
+		const updateSequence = this._updateSequence;
+		const { title, titleHTML, body, bodyHTML } = item;
+		try {
+			const processedBodyHTML = await this.processLinksInBodyHtml(bodyHTML);
+			// A later change is shown by its own refresh.
+			if (this.isDisposed || item !== this._item || updateSequence !== this._updateSequence || title !== item.title || bodyHTML !== item.bodyHTML) {
+				return;
+			}
+			this.setPanelTitle(this.buildPanelTitle(item.number, title));
+			await this._postMessage({
+				command: 'pr.update',
+				pullrequest: { title, titleHTML, body, bodyHTML: processedBodyHTML } satisfies Partial<PullRequest>,
+			});
+		} catch (error) {
+			Logger.error(`Failed to refresh the description: ${formatError(error)}`, PullRequestOverviewPanel.ID);
+		}
+	}
+
+	/**
+	 * Finished checks don't change the update time of the pull request, and neither does being able to merge it because of them.
+	 */
+	protected override async refreshUntrackedChanges(item: PullRequestModel): Promise<void> {
+		const updateSequence = this._updateSequence;
+		const [[status, reviewRequirement]] = await Promise.all([
+			item.getStatusChecks(),
+			// The model reports a change, which refreshes the branch status and the stack.
+			item.getMergeability(),
+		]);
+		if (this.isDisposed || item !== this._item || updateSequence !== this._updateSequence) {
+			return;
+		}
+		await this._postMessage({
+			command: 'pr.update',
+			pullrequest: { status, reviewRequirement } satisfies Partial<PullRequest>,
+		});
 	}
 
 	protected override continueOnGitHub() {
@@ -1003,16 +1046,16 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		return panelKey(pullRequestModel.remote.owner, pullRequestModel.remote.repositoryName, pullRequestModel.number).toLowerCase();
 	}
 
-	public override async refreshPanel(): Promise<void> {
+	public override async refreshPanel(): Promise<boolean> {
 		if (this.isDisposed || !this._panel.visible || this._refreshing) {
-			return;
+			return false;
 		}
 		this._refreshing = true;
 		try {
 			const pullRequest = await this.resolveModel(this._identity);
 			// The panel can be closed while the pull request is resolved, such as when merging it checks out the default branch.
 			if (this.isDisposed) {
-				return;
+				return false;
 			}
 			if (!pullRequest) {
 				throw new Error(
@@ -1020,12 +1063,14 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 				);
 			}
 			await this.updateItem(pullRequest);
+			return true;
 		} catch (error) {
 			if (this.isDisposed) {
 				Logger.debug(`Pull request description closed while refreshing: ${formatError(error)}`, PullRequestOverviewPanel.ID);
 			} else {
 				vscode.window.showErrorMessage(`Error refreshing pull request description: ${formatError(error)}`);
 			}
+			return false;
 		} finally {
 			this._refreshing = false;
 		}
@@ -1925,7 +1970,7 @@ export class PullRequestOverviewPanel extends IssueOverviewPanel<PullRequestMode
 		return PullRequestReviewCommon.updateBranch(
 			this.getReviewContext(),
 			message,
-			() => this.refreshPanel(),
+			async () => { await this.refreshPanel(); },
 			() => this.isUpdateBranchWithGitHubEnabled()
 		);
 	}

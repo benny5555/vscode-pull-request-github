@@ -552,7 +552,7 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 			repo: this.pullRequestModel.remote.repositoryName,
 			number: this.pullRequestModel.number
 		};
-		await PullRequestOverviewPanel.createOrShow(this._telemetry, this._folderRepoManager.context.extensionUri, this._folderRepoManager, identity, this.pullRequestModel);
+		await PullRequestOverviewPanel.createOrShow(this._telemetry, this._folderRepoManager.context.extensionUri, this._folderRepoManager, identity);
 		PullRequestOverviewPanel.scrollToReview(identity.owner, identity.repo, identity.number);
 
 		/* __GDPR__

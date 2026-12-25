@@ -61,7 +61,7 @@ class GitHubIssueOrPullRequestExternalUriOpener extends Disposable implements vs
 		try {
 			const folderRepositoryManager = this._folderRepositoryManagerResolver.getManagerForRepository(identity.owner, identity.repo);
 			if (identity.kind === 'pullRequest') {
-				const pullRequest = folderRepositoryManager.resolvePullRequest(identity.owner, identity.repo, identity.number, true, 'overview').then(requireModel);
+				const pullRequest = folderRepositoryManager.resolvePullRequest(identity.owner, identity.repo, identity.number, false, 'overview').then(requireModel);
 				await PullRequestOverviewPanel.createOrShow(
 					this._telemetry,
 					this._context.extensionUri,

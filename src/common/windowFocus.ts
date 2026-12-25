@@ -1,0 +1,21 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import * as vscode from 'vscode';
+
+/**
+ * Calls the listener when the window gains focus. The window state also changes when the user becomes active or
+ * inactive in a window that keeps its focus, which is not reported.
+ */
+export function onDidFocusWindow(listener: () => void): vscode.Disposable {
+	let focused = vscode.window.state.focused;
+	return vscode.window.onDidChangeWindowState(state => {
+		const gainedFocus = state.focused && !focused;
+		focused = state.focused;
+		if (gainedFocus) {
+			listener();
+		}
+	});
+}

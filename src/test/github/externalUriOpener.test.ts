@@ -190,7 +190,7 @@ describe('GitHubIssueOrPullRequestExternalUriOpener', () => {
 					assert.ok(createWebviewPanel.firstCall.returnValue.webview.html.includes('webview-pr-description.js'));
 					assert.ok(panel.findPanel('aaa', 'bbb', 1000));
 					sandbox.assert.calledOnce(resolveModelStub);
-					assert.deepStrictEqual(resolveModelStub.firstCall.args, ['aaa', 'bbb', 1000, true, kind === 'pullRequest' ? 'overview' : true]);
+					assert.deepStrictEqual(resolveModelStub.firstCall.args, kind === 'pullRequest' ? ['aaa', 'bbb', 1000, false, 'overview'] : ['aaa', 'bbb', 1000, true, true]);
 				} finally {
 					resolveModel(undefined);
 					await opening;
