@@ -32,7 +32,8 @@ export interface PRStatusChange {
 
 interface CachedPRs {
 	clearRequested: boolean;
-	maxKnownPR: number | undefined; // used to determine if there have been new PRs created since last query
+	/** The last pull request activity from before the items were fetched, to tell whether they can be out of date. `undefined` when not known. */
+	activity: string | undefined;
 	items: ItemsResponseResult<PullRequestModel>;
 }
 
@@ -59,7 +60,8 @@ export class PrsTreeModel extends Disposable {
 	private readonly _repoEvents: Map<FolderRepositoryManager, vscode.Disposable[]> = new Map();
 	private _getPullRequestsForQueryLock: Promise<void> = Promise.resolve();
 	private readonly _getAllPullRequestsLocks = new WeakMap<FolderRepositoryManager, Promise<void>>();
-	private _allPullRequestsCacheGeneration: number = 0;
+	/** Changes with every invalidation, so that a fetch can tell whether its response was invalidated while it was in flight. */
+	private _cacheGeneration: number = 0;
 	private _sentNoRepoTelemetry: boolean = false;
 
 	public readonly copilotStateModel: CopilotStateModel;
@@ -199,7 +201,7 @@ export class PrsTreeModel extends Disposable {
 	}
 
 	public forceClearCache(silent: boolean = false) {
-		this._allPullRequestsCacheGeneration++;
+		this._cacheGeneration++;
 		this._cachedPRs.clear();
 		this._allCachedPRs.clear();
 		if (!silent) {
@@ -211,12 +213,15 @@ export class PrsTreeModel extends Disposable {
 		return this._allCachedPRs.has(pr);
 	}
 
+	/**
+	 * Marks the cached queries so that they are fetched again if there was pull request activity since they were.
+	 */
 	public clearCache(silent: boolean = false) {
 		if (this._cachedPRs.size === 0) {
 			return;
 		}
 
-		this._allPullRequestsCacheGeneration++;
+		this._cacheGeneration++;
 		// Instead of clearing the entire cache, mark each cached query as requiring refresh.
 		for (const queries of this._cachedPRs.values()) {
 			for (const [, cachedPRs] of queries.entries()) {
@@ -232,6 +237,7 @@ export class PrsTreeModel extends Disposable {
 	}
 
 	private _clearOneCache(folderRepoManager: FolderRepositoryManager, query: string | PRType.LocalPullRequest | PRType.All) {
+		this._cacheGeneration++;
 		const cache = this.getFolderCache(folderRepoManager);
 		if (cache.has(query)) {
 			const cachedForQuery = cache.get(query);
@@ -315,7 +321,7 @@ export class PrsTreeModel extends Disposable {
 			.filter(pr => pr.isOpen || (pr.isClosed && useReviewConfiguration.closed) || (pr.isMerged && useReviewConfiguration.merged));
 		const toCache: CachedPRs = {
 			clearRequested: false,
-			maxKnownPR: undefined,
+			activity: undefined,
 			items: { hasMorePages: false, hasUnsearchedRepositories: false, items: prs, totalCount: prs.length }
 		};
 		cache.set(PRType.LocalPullRequest, toCache);
@@ -331,14 +337,14 @@ export class PrsTreeModel extends Disposable {
 		return { hasMorePages: false, hasUnsearchedRepositories: false, items: prs };
 	}
 
-	private async _testIfRefreshNeeded(cached: CachedPRs, query: string, folderManager: FolderRepositoryManager): Promise<boolean> {
-		if (!cached.clearRequested) {
-			return false;
-		}
-
+	/**
+	 * @returns The last pull request activity in the repository of the query, or `undefined` when not known, in which case
+	 * the query always has to be refreshed.
+	 */
+	private async _getQueryActivity(query: string, folderManager: FolderRepositoryManager): Promise<string | undefined> {
 		const repoInfo = await extractRepoFromQuery(folderManager, query);
 		if (!repoInfo) {
-			// Query doesn't specify a repo or org, so always refresh
+			// Query doesn't specify a repo or org
 			// Send telemetry once indicating we couldn't find a repo in the query.
 			if (!this._sentNoRepoTelemetry) {
 				/* __GDPR__
@@ -347,18 +353,12 @@ export class PrsTreeModel extends Disposable {
 				this._telemetry.sendTelemetryEvent('pr.expand.noRepo');
 				this._sentNoRepoTelemetry = true;
 			}
-			return true;
+			return;
 		}
-
-		const currentMax = await this._getMaxKnownPR(repoInfo);
-		if (currentMax !== cached.maxKnownPR) {
-			cached.maxKnownPR = currentMax;
-			return true;
-		}
-		return false;
+		return this._getRepositoryActivity(repoInfo);
 	}
 
-	private async _getMaxKnownPR(repoInfo: RemoteInfo): Promise<number | undefined> {
+	private async _getRepositoryActivity(repoInfo: RemoteInfo): Promise<string | undefined> {
 		const manager = this._reposManager.getManagerForRepository(repoInfo.owner, repoInfo.repositoryName);
 		if (!manager) {
 			return;
@@ -367,7 +367,13 @@ export class PrsTreeModel extends Disposable {
 		if (!repo) {
 			return;
 		}
-		return repo.getMaxPullRequest();
+		return repo.getLatestPullRequestActivity();
+	}
+
+	/** @returns The last pull request activity in all of the folder's repositories, or `undefined` when not known for one of them. */
+	private async _getFolderActivity(folderManager: FolderRepositoryManager): Promise<string | undefined> {
+		const activities = await Promise.all(folderManager.gitHubRepositories.map(repository => repository.getLatestPullRequestActivity()));
+		return activities.length && activities.every(activity => activity !== undefined) ? activities.join() : undefined;
 	}
 
 	// Returns the cumulative query results, including all previously fetched pages.
@@ -379,23 +385,19 @@ export class PrsTreeModel extends Disposable {
 		await prev;
 
 		try {
-			let maxKnownPR: number | undefined;
+			const generation = this._cacheGeneration;
 			const cache = this.getFolderCache(folderRepoManager);
-			const cachedPRs = cache.get(query)!;
-			if (!fetchNextPage && cache.has(query)) {
-				const shouldRefresh = await this._testIfRefreshNeeded(cache.get(query)!, query, folderRepoManager);
-				maxKnownPR = cachedPRs.maxKnownPR;
-				if (!shouldRefresh) {
-					cachedPRs.clearRequested = false;
-					return cachedPRs.items;
-				}
+			const cachedPRs = cache.get(query);
+			if (!fetchNextPage && cachedPRs && !cachedPRs.clearRequested) {
+				return cachedPRs.items;
 			}
 
-			if (!maxKnownPR) {
-				const repoInfo = await extractRepoFromQuery(folderRepoManager, query);
-				if (repoInfo) {
-					maxKnownPR = await this._getMaxKnownPR(repoInfo);
-				}
+			// The items include the pages that are already cached, so they are only as new as those.
+			const previousPages = fetchNextPage ? cachedPRs : undefined;
+			const activity = previousPages ? previousPages.activity : await this._getQueryActivity(query, folderRepoManager);
+			if (!fetchNextPage && cachedPRs && activity !== undefined && activity === cachedPRs.activity) {
+				cachedPRs.clearRequested = generation !== this._cacheGeneration;
+				return cachedPRs.items;
 			}
 
 			const prs = await folderRepoManager.getPullRequests(
@@ -403,10 +405,11 @@ export class PrsTreeModel extends Disposable {
 				{ fetchNextPage, fetchOnePagePerRepo },
 				query,
 			);
-			if (fetchNextPage) {
-				prs.items = cachedPRs?.items.items.concat(prs.items) ?? prs.items;
+			if (previousPages) {
+				prs.items = previousPages.items.items.concat(prs.items);
 			}
-			cache.set(query, { clearRequested: false, items: prs, maxKnownPR });
+			// An invalidation during the fetch must not be undone by its response.
+			cache.set(query, { clearRequested: !!previousPages?.clearRequested || generation !== this._cacheGeneration, items: prs, activity });
 			prs.items.forEach(pr => this._allCachedPRs.add(pr));
 
 			/* __GDPR__
@@ -435,10 +438,16 @@ export class PrsTreeModel extends Disposable {
 		await prev;
 
 		try {
-			const cacheGeneration = this._allPullRequestsCacheGeneration;
+			const generation = this._cacheGeneration;
 			const cache = this.getFolderCache(folderRepoManager);
 			const allCache = cache.get(PRType.All);
 			if (!update && allCache && !allCache.clearRequested && !fetchNextPage) {
+				return allCache.items;
+			}
+
+			const activity = fetchNextPage && allCache ? allCache.activity : await this._getFolderActivity(folderRepoManager);
+			if (!update && allCache && !fetchNextPage && activity !== undefined && activity === allCache.activity) {
+				allCache.clearRequested = generation !== this._cacheGeneration;
 				return allCache.items;
 			}
 
@@ -450,8 +459,8 @@ export class PrsTreeModel extends Disposable {
 				prs.items = allCache?.items.items.concat(prs.items) ?? prs.items;
 			}
 			// An invalidation during the fetch must not be undone by its response.
-			if (cacheGeneration === this._allPullRequestsCacheGeneration && cache.get(PRType.All) === allCache) {
-				cache.set(PRType.All, { clearRequested: false, items: prs, maxKnownPR: undefined });
+			if (generation === this._cacheGeneration && cache.get(PRType.All) === allCache) {
+				cache.set(PRType.All, { clearRequested: false, items: prs, activity });
 				prs.items.forEach(pr => this._allCachedPRs.add(pr));
 			}
 
@@ -476,6 +485,7 @@ export class PrsTreeModel extends Disposable {
 		if (!withStateChange || withStateChange.length === 0) {
 			return;
 		}
+		this._cacheGeneration++;
 		for (const [, queries] of this._cachedPRs.entries()) {
 			for (const [queryKey, cachedPRs] of queries.entries()) {
 				if (!cachedPRs || !cachedPRs.items.items || cachedPRs.items.items.length === 0) {

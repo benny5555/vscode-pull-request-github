@@ -43,7 +43,7 @@ describe('Copilot pull request polling', function () {
 	let pages: Map<GitHubRepository, PullRequestModel[][]>;
 	let settings: Map<string, unknown>;
 	let inspect: SinonStub;
-	let maxKnownPR: SinonStub;
+	let activity: SinonStub;
 	let fetchPages: SinonStub;
 	let timeline: SinonStub;
 	let watcher: CopilotPRWatcher | undefined;
@@ -109,7 +109,7 @@ describe('Copilot pull request polling', function () {
 		sinon.stub(folderManager, 'getPullRequestDefaults').resolves({ owner: 'octo', repo: 'repo', base: 'main' });
 		sinon.stub(folderManager, 'getActiveGitHubRemotes').callsFake(() => folderManager.gitHubRepositories.map(repo => repo.remote));
 		origin = await addRemote('origin', 'repo');
-		maxKnownPR = sinon.stub(origin, 'getMaxPullRequest').resolves(100);
+		activity = sinon.stub(origin, 'getLatestPullRequestActivity').resolves('100@2026-12-24T10:00:00Z');
 		reposManager.insertFolderManager(folderManager);
 		model = new PrsTreeModel(telemetry, reposManager, context);
 		sinon.stub(PullRequestModel.prototype, 'getStatusChecks').resolves([null, null]);
@@ -173,7 +173,7 @@ describe('Copilot pull request polling', function () {
 		await model.refreshCopilotStateChanges(true);
 		timeline.resetHistory();
 		pages.set(origin, [[first], [second]]);
-		maxKnownPR.resolves(101);
+		activity.resolves('101@2026-12-24T11:00:00Z');
 
 		assert.strictEqual(await model.refreshCopilotStateChanges(true), true);
 
@@ -350,7 +350,7 @@ describe('Copilot pull request polling', function () {
 			assert.deepStrictEqual(response.items, [first, third]);
 
 			pages.set(origin, [[first], [second]]);
-			maxKnownPR.resolves(101);
+			activity.resolves('101@2026-12-24T11:00:00Z');
 			model.clearCopilotCaches();
 			response = await model.getPullRequestsForQuery(folderManager, false, query, fetchOnePagePerRepo);
 			assert.deepStrictEqual(response.items, [first, third]);
@@ -371,6 +371,75 @@ describe('Copilot pull request polling', function () {
 			assert.strictEqual(await model.getPullRequestsForQuery(folderManager, false, query), restored);
 		});
 	}
+
+	describe('refreshing a cleared query', function () {
+		it('fetches again once a pull request was merged, which does not add a new pull request', async function () {
+			const merged = pullRequest(99);
+			const open = pullRequest(100);
+			pages.set(origin, [[merged, open]]);
+			await model.getPullRequestsForQuery(folderManager, false, query);
+			pages.set(origin, [[open]]);
+			activity.resolves('99@2026-12-24T11:00:00Z');
+
+			model.clearCache(true);
+
+			assert.deepStrictEqual((await model.getPullRequestsForQuery(folderManager, false, query)).items, [open]);
+		});
+
+		it('keeps the results while there was no pull request activity', async function () {
+			pages.set(origin, [[pullRequest(100)]]);
+			const response = await model.getPullRequestsForQuery(folderManager, false, query);
+
+			model.clearCache(true);
+
+			assert.strictEqual(await model.getPullRequestsForQuery(folderManager, false, query), response);
+			assert.strictEqual(await model.getPullRequestsForQuery(folderManager, false, query), response);
+			assert.deepStrictEqual(fetchedPages(), [1]);
+			sinon.assert.calledTwice(activity);
+		});
+
+		it('fetches again when it is not known whether there was activity', async function () {
+			activity.resolves(undefined);
+			pages.set(origin, [[pullRequest(100)]]);
+			await model.getPullRequestsForQuery(folderManager, false, query);
+
+			model.clearCache(true);
+			await model.getPullRequestsForQuery(folderManager, false, query);
+
+			assert.deepStrictEqual(fetchedPages(), [1, 1]);
+		});
+
+		for (const cached of [false, true]) {
+			it(`does not let a response undo an invalidation from while it was in flight when ${cached ? 'cached before' : 'not cached before'}`, async function () {
+				const merged = pullRequest(99);
+				const open = pullRequest(100);
+				if (cached) {
+					pages.set(origin, [[merged, open]]);
+					await model.getPullRequestsForQuery(folderManager, false, query);
+					activity.resolves('100@2026-12-24T10:30:00Z');
+					model.clearCache(true);
+				}
+				fetchPages.resetHistory();
+				let started!: () => void;
+				const fetching = new Promise<void>(resolve => started = resolve);
+				let respond!: () => void;
+				fetchPages.onFirstCall().callsFake(() => {
+					started();
+					return new Promise(resolve => respond = () => resolve({ items: [merged, open], hasMorePages: false, totalCount: 2 }));
+				});
+				const inFlight = model.getPullRequestsForQuery(folderManager, false, query);
+				await fetching;
+
+				activity.resolves('99@2026-12-24T11:00:00Z');
+				pages.set(origin, [[open]]);
+				model.clearCache(true);
+				respond();
+				await inFlight;
+
+				assert.deepStrictEqual((await model.getPullRequestsForQuery(folderManager, false, query)).items, [open]);
+			});
+		}
+	});
 
 	describe('watcher recovery', function () {
 		let clock: SinonFakeTimers;

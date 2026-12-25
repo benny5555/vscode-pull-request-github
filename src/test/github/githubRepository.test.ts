@@ -363,6 +363,19 @@ describe('GitHubRepository', function () {
 			return numbers.map(number => repo.createOrUpdatePullRequestModel(convertRESTPullRequestToRawPullRequest(restPullRequest(number), repo)));
 		}
 
+		it('identifies the last pull request activity, including of closed pull requests, and whether it is known', async function () {
+			const parameters = { owner: 'owner', repo: 'repo', state: 'all', sort: 'updated', direction: 'desc', per_page: 1 };
+			const merged = { ...restPullRequest(1347), updated_at: '2026-12-24T10:00:00Z' };
+			const activity = async () => repo.getLatestPullRequestActivity();
+
+			repo.queryProvider.expectOctokitRequest(['pulls', 'list'], [parameters], [merged]);
+			assert.strictEqual(await activity(), '1347@2026-12-24T10:00:00Z');
+			repo.queryProvider.expectOctokitRequest(['pulls', 'list'], [parameters], []);
+			assert.strictEqual(await activity(), 'none');
+			repo.queryProvider.expectOctokitError(['pulls', 'list'], [parameters], new Error('Not available'));
+			assert.strictEqual(await activity(), undefined);
+		});
+
 		it('loads them for each page of all open pull requests in one request, without delaying the page', async function () {
 			repo.queryProvider.expectOctokitRequest(['pulls', 'list'], [{ owner: 'owner', repo: 'repo', per_page: 20, page: 1 }],
 				[restPullRequest(1347), restPullRequest(1348)]);

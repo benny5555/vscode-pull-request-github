@@ -1532,6 +1532,28 @@ export class GitHubRepository extends Disposable {
 	}
 
 	/**
+	 * Identifies the last change to any pull request in this repository, such as one being opened, merged or closed.
+	 * @returns `undefined` when it could not be loaded, so it is not known whether anything changed.
+	 */
+	async getLatestPullRequestActivity(): Promise<string | undefined> {
+		try {
+			const { octokit, remote } = await this.ensure();
+			const { data } = await octokit.call(octokit.api.pulls.list, {
+				owner: remote.owner,
+				repo: remote.repositoryName,
+				state: 'all',
+				sort: 'updated',
+				direction: 'desc',
+				per_page: 1,
+			});
+			return data.length ? `${data[0].number}@${data[0].updated_at}` : 'none';
+		} catch (e) {
+			Logger.error(`Unable to fetch the latest pull request activity: ${e}`, this.id);
+			return;
+		}
+	}
+
+	/**
 	 * Returns the highest known issue or pull request number for this repository.
 	 * Issues and pull requests share the same number sequence on GitHub, so the
 	 * larger of the two latest items is an upper bound for any valid number.

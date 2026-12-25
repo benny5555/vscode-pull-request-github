@@ -237,6 +237,23 @@ describe('GitHub Pull Requests view', function () {
 		});
 	});
 
+	it('checks the queries for changes when the window gains focus, but not when the user becomes active in it', function () {
+		provider.dispose();
+		const windowStateChanged = new vscode.EventEmitter<vscode.WindowState>();
+		context.subscriptions.push(windowStateChanged);
+		sinon.stub(vscode.window, 'state').get(() => ({ focused: true, active: true }));
+		sinon.stub(vscode.window, 'onDidChangeWindowState').callsFake(windowStateChanged.event);
+		const clearCache = sinon.stub(prsTreeModel, 'clearCache');
+		provider = new PullRequestsTreeDataProvider(prsTreeModel, telemetry, context, reposManager);
+
+		windowStateChanged.fire({ focused: true, active: false });
+		windowStateChanged.fire({ focused: false, active: false });
+		sinon.assert.notCalled(clearCache);
+		windowStateChanged.fire({ focused: true, active: false });
+		windowStateChanged.fire({ focused: true, active: true });
+		assert.deepStrictEqual(clearCache.args, [[]]);
+	});
+
 	it('has no children when no workspace folders are open', async function () {
 		sinon.stub(vscode.workspace, 'workspaceFolders').value(undefined);
 
@@ -826,6 +843,24 @@ describe('GitHub Pull Requests view', function () {
 				});
 			}
 		}
+
+		it('fetches a cleared list again only after pull request activity', async function () {
+			const repository = discoveredRepository;
+			assert(repository);
+			sinon.stub(folderManager, 'gitHubRepositories').get(() => [repository]);
+			const activity = sinon.stub(repository, 'getLatestPullRequestActivity').resolves('2@2026-12-24T10:00:00Z');
+			getPullRequests.callsFake(async () => ({ items: [pullRequest], hasMorePages: false, hasUnsearchedRepositories: false }));
+			const result = await prsTreeModel.getAllPullRequests(folderManager, false);
+
+			prsTreeModel.clearCache(true);
+			assert.strictEqual(await prsTreeModel.getAllPullRequests(folderManager, false), result);
+			assert.strictEqual(getPullRequests.callCount, 1);
+
+			activity.resolves('1@2026-12-24T11:00:00Z');
+			prsTreeModel.clearCache(true);
+			assert.notStrictEqual(await prsTreeModel.getAllPullRequests(folderManager, false), result);
+			assert.strictEqual(getPullRequests.callCount, 2);
+		});
 
 		it('loads another folder independently while keeping requests in the first folder serialized', async function () {
 			const otherFolderManager = new FolderRepositoryManager(1, context, new MockRepository(), telemetry, new GitApiImpl(reposManager), credentialStore, createPrHelper, mockThemeWatcher);

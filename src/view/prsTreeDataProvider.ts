@@ -18,6 +18,7 @@ import { AUTO_REFRESH_QUERIES, FILE_LIST_LAYOUT, GITHUB_ENTERPRISE, PR_SETTINGS_
 import { ITelemetry } from '../common/telemetry';
 import { createPRNodeIdentifier } from '../common/uri';
 import { formatError } from '../common/utils';
+import { onDidFocusWindow } from '../common/windowFocus';
 import { EXTENSION_ID } from '../constants';
 import { FolderRepositoryManager, ReposManagerState } from '../github/folderRepositoryManager';
 import { PullRequestChangeEvent } from '../github/githubRepository';
@@ -254,6 +255,8 @@ export class PullRequestsTreeDataProvider extends Disposable implements vscode.T
 			}
 		}));
 		this.updateAutoRefresh();
+		// Pull requests are often merged or closed in the browser or a terminal, which the user comes back from.
+		this._register(onDidFocusWindow(() => this.prsTreeModel.clearCache()));
 		this._register(vscode.workspace.onDidGrantWorkspaceTrust(() => this.refreshAll()));
 
 		this._register(this._view.onDidChangeCheckboxState(e => TreeUtils.processCheckboxUpdates(e, [])));
