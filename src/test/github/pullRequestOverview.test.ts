@@ -1813,6 +1813,37 @@ describe('PullRequestOverview', function () {
 			assert(ctx.throwError.notCalled);
 		});
 
+		for (const { base, cleanup } of [{ base: 'new-feature', cleanup: false }, { base: 'production', cleanup: true }]) {
+			it(`refreshes every open pull request in the stack and ${cleanup ? 'cleans up the branch' : 'keeps the branch while it is the base of the one above'}`, async function () {
+				const ctx = createMergeContext();
+				(ctx.item.getStack as SinonStub).resolves({
+					...stack, size: 4, pullRequests: [
+						{ ...stack.pullRequests[0], position: 0, number: 998, state: GithubItemStateEnum.Merged },
+						...stack.pullRequests,
+						{ ...stack.pullRequests[1], position: 3, number: 1001 },
+					],
+				});
+				sinon.stub(ctx.item, 'mergeStack').resolves('merged');
+				const refresh = sinon.stub(repo, 'getPullRequest').callsFake(async number => number === 1000 ? ctx.item
+					: new PullRequestModel(credentialStore, telemetry, repo, remote, convertRESTPullRequestToRawPullRequest(
+						new PullRequestBuilder().number(number).base(b => b.ref(number === 1001 ? base : 'production')).build(), repo)));
+				const deletion = { command: 'pr.deleteBranch', branchTypes: ['local'] };
+				sinon.stub(repo, 'getMetadata').resolves({ delete_branch_on_merge: true } as Awaited<ReturnType<typeof repo.getMetadata>>);
+				sinon.stub(pullRequestManager, 'getBranchNameForPullRequest').resolves({ branch: 'new-feature' });
+				sinon.stub(pullRequestManager, 'getPullRequestRepositoryDefaultBranch').resolves('main');
+				const deleteLocal = sinon.stub(pullRequestManager.repository, 'deleteBranch').resolves();
+				const pick = sinon.stub(vscode.window, 'showQuickPick').callsFake(async items => (await items).filter(item => item.label.startsWith('Delete local branch')) as never);
+
+				await PullRequestReviewCommon.mergeStack(ctx, { req: '5', command: 'pr.merge-stack', args: { method: 'merge' } });
+
+				assert.deepStrictEqual(refresh.args.map(([number]) => number), [999, 1000, 1001]);
+				assert.strictEqual(pick.called, cleanup);
+				assert.strictEqual(deleteLocal.called, cleanup);
+				assert.deepStrictEqual(ctx.postMessage.args, cleanup ? [[deletion]] : []);
+				assert(ctx.throwError.notCalled);
+			});
+		}
+
 		it('reports a rejected merge rather than sending a successful response', async function () {
 			const ctx = createMergeContext();
 			sinon.stub(ctx.item, 'mergeStack').rejects(new Error('Required checks failed'));

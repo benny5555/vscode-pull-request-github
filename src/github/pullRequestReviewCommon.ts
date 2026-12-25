@@ -7,7 +7,7 @@
 import * as vscode from 'vscode';
 import { addAttestationCommit } from './attestationCommit';
 import { FolderRepositoryManager } from './folderRepositoryManager';
-import { GithubItemStateEnum, IAccount, isITeam, ITeam, MergeMethod, MergeQueueEntry, PullRequestMergeability, reviewerId, ReviewState } from './interface';
+import { GithubItemStateEnum, IAccount, isITeam, ITeam, MergeMethod, MergeQueueEntry, PullRequestMergeability, PullRequestStack, reviewerId, ReviewState } from './interface';
 import { BranchInfo } from './pullRequestGitHelper';
 import { PullRequestModel } from './pullRequestModel';
 import { ConvertToDraftReply, MergeStackArgs, OpenCheckDetailsArgs, PullRequest, ReadyForReviewReply, ReviewType, StackMergeResult, SubmitReviewReply } from './views';
@@ -58,16 +58,45 @@ export namespace PullRequestReviewCommon {
 				void vscode.window.showInformationMessage(vscode.l10n.t('The pull request stack has been added to the merge queue.'));
 			}
 			if (status === 'merged' || status === 'enqueued') {
-				void item.githubRepository.getPullRequest(item.number, 'mergeStack').then(refreshed => {
-					if (!refreshed) {
-						Logger.error(`Unable to refresh pull request #${item.number} after stack merge`, 'PullRequestReviewCommon');
-					}
-				}, error => Logger.error(`Unable to refresh stack merge: ${formatError(error)}`, 'PullRequestReviewCommon'));
+				const refreshed = await refreshStackPullRequests(item, stack);
+				if (status === 'merged') {
+					await deleteBranchAfterStackMerge(ctx, refreshed);
+				}
 			}
 		} catch (error) {
 			Logger.error(`Failed to merge pull request stack: ${formatError(error)}`, 'PullRequestReviewCommon');
 			void vscode.window.showErrorMessage(vscode.l10n.t('Unable to merge pull request stack: {0}', formatError(error)));
 			ctx.throwError(message, formatError(error));
+		}
+	}
+
+	/**
+	 * Loads the pull requests that were open in a stack before it was merged again, which updates them everywhere they are
+	 * shown: the ones below are merged too, and GitHub moves the ones above to another base.
+	 */
+	async function refreshStackPullRequests(item: PullRequestModel, stack: PullRequestStack): Promise<(PullRequestModel | undefined)[]> {
+		return Promise.all(stack.pullRequests.filter(entry => entry.state === GithubItemStateEnum.Open).map(async entry => {
+			const refreshed = await item.githubRepository.getPullRequest(entry.number, 'mergeStack', false, false, 'overview');
+			if (!refreshed) {
+				Logger.error(`Unable to refresh pull request #${entry.number} after stack merge`, 'PullRequestReviewCommon');
+			}
+			return refreshed;
+		}));
+	}
+
+	/**
+	 * Cleans up the branch of the pull request that the stack was merged from, like merging it without a stack does.
+	 * GitHub moves the pull requests above to another base in its own time, so the branch is kept while it can still be the base of one.
+	 */
+	async function deleteBranchAfterStackMerge(ctx: ReviewContext, refreshed: (PullRequestModel | undefined)[]): Promise<void> {
+		const { item, folderRepositoryManager } = ctx;
+		if (!refreshed.every(pr => !!pr && (pr.number === item.number || !pr.isOpen || pr.base.ref !== item.head?.ref))) {
+			Logger.appendLine(`Keeping the branch of #${item.number}, which can still be the base of a pull request in its stack.`, 'PullRequestReviewCommon');
+			return;
+		}
+		const branchDeletionMessage = await handleBranchDeletionAfterMerge(folderRepositoryManager, item);
+		if (branchDeletionMessage) {
+			await ctx.postMessage(branchDeletionMessage);
 		}
 	}
 
