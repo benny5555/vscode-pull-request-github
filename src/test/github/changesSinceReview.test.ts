@@ -527,6 +527,23 @@ describe('changesSinceReview', function () {
 			assert.ok(showWarningMessage.notCalled);
 		});
 
+		it('reports whether the user or a push changed what the range shows', async function () {
+			const { model, gitHub } = createModel(false);
+			const changes: boolean[] = [];
+			context.subscriptions.push(model.onDidChangeChangesSinceReview(({ selected }) => changes.push(selected)));
+			gitHub.expectSinceReview(mergedBaseBranch);
+			gitHub.expectHeadFiles(mergedBaseBranch);
+			model.showChangesSinceReview = true;
+			assert.deepStrictEqual(changes, [true]);
+			// The head was the reviewed commit until this push.
+			model.hasChangesSinceLastReview = false;
+
+			await model.getFileChangesInfo(new LocalTreesRepository(mergedBaseBranch));
+			await model.getFileChangesInfo(new LocalTreesRepository(mergedBaseBranch));
+
+			assert.deepStrictEqual(changes, [true, false]);
+		});
+
 		it('shows all changes and warns once when a merge changed what the pull request does', async function () {
 			const { model, gitHub } = createModel(true);
 			gitHub.expectSinceReview(fakeMerge);

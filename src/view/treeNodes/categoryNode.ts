@@ -6,6 +6,7 @@
 import * as vscode from 'vscode';
 import { RemoteInfo } from '../../../common/types';
 import { AuthenticationError } from '../../common/authentication';
+import { disposeAll } from '../../common/lifecycle';
 import { DEV_MODE, GITHUB_ENTERPRISE, PR_SETTINGS_NAMESPACE, URIS } from '../../common/settingKeys';
 import { ITelemetry } from '../../common/telemetry';
 import { toQueryUri } from '../../common/uri';
@@ -259,7 +260,6 @@ export class CategoryTreeNode extends TreeNode implements vscode.TreeItem {
 	}
 
 	override async getChildren(shouldDispose: boolean = true): Promise<TreeNode[]> {
-		await super.getChildren(shouldDispose);
 		if (!shouldDispose && this._children) {
 			return this._children;
 		}
@@ -272,6 +272,19 @@ export class CategoryTreeNode extends TreeNode implements vscode.TreeItem {
 			}
 		}
 		return isFirstLoad ? this._firstLoad! : this.doGetChildren();
+	}
+
+	/**
+	 * The new nodes already registered for the comments of their pull requests, so disposing the old nodes afterwards keeps the
+	 * comment threads and the replies that are being written in them.
+	 */
+	private replaceChildren(children: TreeNode[]): TreeNode[] {
+		const oldChildren = this._children;
+		this._children = children;
+		if (oldChildren) {
+			disposeAll(oldChildren);
+		}
+		return children;
 	}
 
 	private _firstLoad: Promise<TreeNode[]> | undefined;
@@ -346,14 +359,10 @@ export class CategoryTreeNode extends TreeNode implements vscode.TreeItem {
 				nodes.push(new PRCategoryActionNode(this, PRCategoryActionType.TryOtherRemotes, this));
 			}
 
-			this._children = nodes;
-			return nodes;
+			return this.replaceChildren(nodes);
 		} else {
 			const category = needLogin ? PRCategoryActionType.Login : PRCategoryActionType.Empty;
-			const result = [new PRCategoryActionNode(this, category)];
-
-			this._children = result;
-			return result;
+			return this.replaceChildren([new PRCategoryActionNode(this, category)]);
 		}
 	}
 

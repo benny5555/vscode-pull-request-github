@@ -130,6 +130,11 @@ export interface ReviewThreadChangeEvent {
 	removed: IReviewThread[];
 }
 
+export interface DiffRangeChangeEvent {
+	/** Whether the user selected another range. Otherwise the selected range shows other commits because of a push. */
+	selected: boolean;
+}
+
 export interface FileViewedStateChangeEvent {
 	changed: {
 		fileName: string;
@@ -189,7 +194,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	 * Kept off the range itself so that resolving does not look like a range change to observers.
 	 */
 	private _resolvedPresetBase?: { key: string; baseSha: string | undefined };
-	/** Incremented whenever the range changes so that in-flight file change requests can detect that they are stale. */
+	/** Incremented whenever the range, head or base changes so that in-flight file change requests can detect that they are stale. */
 	private _diffRangeGeneration = 0;
 	private _hasPendingReview: boolean = false;
 	private _onDidChangePendingReviewState: vscode.EventEmitter<boolean> = this._register(new vscode.EventEmitter<boolean>());
@@ -206,7 +211,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 	private _onDidChangeFileViewedState = this._register(new vscode.EventEmitter<FileViewedStateChangeEvent>());
 	public onDidChangeFileViewedState = this._onDidChangeFileViewedState.event;
 
-	private _onDidChangeChangesSinceReview = this._register(new vscode.EventEmitter<void>());
+	private _onDidChangeChangesSinceReview = this._register(new vscode.EventEmitter<DiffRangeChangeEvent>());
 	public onDidChangeChangesSinceReview = this._onDidChangeChangesSinceReview.event;
 
 	private _hasComments: boolean;
@@ -314,10 +319,8 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 		this._diffRange = range;
 		this._resolvedPresetBase = undefined;
-		this._diffRangeGeneration++;
-		this._fileChanges.clear();
-		this._rawFileChangesCache = undefined;
-		this._onDidChangeChangesSinceReview.fire();
+		this.clearFileChanges();
+		this._onDidChangeChangesSinceReview.fire({ selected: true });
 	}
 
 	/**
@@ -377,6 +380,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 		if (this.head && item.head && (this.head.ref !== item.head.ref || this.head.sha !== item.head.sha)) {
 			changes.head = true;
+			this.clearFileChanges();
 			this._statusChecks = undefined;
 		}
 		if (this.item.mergeable !== item.mergeable) {
@@ -384,9 +388,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 		if (this.base && item.base && (this.base.ref !== item.base.ref || this.base.sha !== item.base.sha)) {
 			changes.base = true;
-			// The cached file changes were compared against the old base.
-			this._fileChanges.clear();
-			this._rawFileChangesCache = undefined;
+			this.clearFileChanges();
 		}
 
 		this.suggestedReviewers = item.suggestedReviewers;
@@ -2260,11 +2262,32 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		return this._rawFileChangesCache;
 	}
 
-	async getFileChangesInfo(repository?: Repository) {
+	/** The file changes were compared between other commits than the ones that are compared now. */
+	private clearFileChanges(): void {
+		this._diffRangeGeneration++;
 		this._fileChanges.clear();
-		const data = await this.getRawFileChangesInfo(repository);
-		const mergebase = this.mergeBase || this.base.sha;
-		const parsed = await parseDiff(data, mergebase);
+		this._rawFileChangesCache = undefined;
+	}
+
+	private _fileChangesRequest: Promise<(SlimFileChange | InMemFileChange)[]> | undefined;
+	/**
+	 * Loads the file changes. Everything that shows them does so after the same update of the pull request, so they share
+	 * a request that is still running, which only resolves once it has compared the latest commits.
+	 */
+	getFileChangesInfo(repository?: Repository): Promise<(SlimFileChange | InMemFileChange)[]> {
+		this._fileChangesRequest ??= this.loadFileChanges(repository).finally(() => { this._fileChangesRequest = undefined; });
+		return this._fileChangesRequest;
+	}
+
+	private async loadFileChanges(repository?: Repository): Promise<(SlimFileChange | InMemFileChange)[]> {
+		this._fileChanges.clear();
+		let generation: number;
+		let parsed: (SlimFileChange | InMemFileChange)[];
+		do {
+			generation = this._diffRangeGeneration;
+			const data = await this.getRawFileChangesInfo(repository);
+			parsed = await parseDiff(data, this.mergeBase || this.base.sha);
+		} while (generation !== this._diffRangeGeneration);
 		parsed.forEach(fileChange => {
 			this._fileChanges.set(fileChange.fileName, fileChange);
 		});
@@ -2474,7 +2497,7 @@ export class PullRequestModel extends IssueModel<PullRequest> implements IPullRe
 		}
 
 		if (oldHasChangesSinceReview !== undefined && oldHasChangesSinceReview !== this.hasChangesSinceLastReview && this.hasChangesSinceLastReview && this.showChangesSinceReview) {
-			this._onDidChangeChangesSinceReview.fire();
+			this._onDidChangeChangesSinceReview.fire({ selected: false });
 		}
 
 		Logger.debug(`Fetch file changes and merge base of PR #${this.number} - done, total files ${files.length} `, PullRequestModel.ID,);

@@ -113,6 +113,7 @@ export class PRCommentControllerRegistry extends Disposable implements vscode.Co
 
 	public registerCommentingRangeProvider(prNumber: number, provider: vscode.CommentingRangeProvider2): vscode.Disposable {
 		if (this._prCommentingRangeProviders[prNumber]) {
+			this._prCommentingRangeProviders[prNumber].provider = provider;
 			this._prCommentingRangeProviders[prNumber].refCount += 1;
 			return this._prCommentingRangeProviders[prNumber];
 		}

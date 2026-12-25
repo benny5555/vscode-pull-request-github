@@ -825,9 +825,13 @@ export class ReviewManager extends Disposable {
 
 		this._activePrViewCoordinator.setPullRequest(pr, this._folderRepoManager, this, previousActive);
 		this._localToDispose.push(
-			pr.onDidChangeChangesSinceReview(() => this._changesSinceLastReviewProgress.run(async () => {
+			pr.onDidChangeChangesSinceReview(({ selected }) => this._changesSinceLastReviewProgress.run(async () => {
 				this.changesInPrDataProvider.refresh();
 				await this.updateComments();
+				if (!selected) {
+					// A push must not open or replace editors.
+					return;
+				}
 				await this.reopenNewReviewDiffs();
 				await this._closeOutdatedMultiDiffEditors(pr);
 				PullRequestModel.openChanges(this._folderRepoManager, pr);

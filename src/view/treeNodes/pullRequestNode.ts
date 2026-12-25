@@ -10,16 +10,18 @@ import { COPILOT_ACCOUNTS } from '../../common/comment';
 import { getCommentingRanges } from '../../common/commentingRanges';
 import { describeDiffRange } from '../../common/diffRangeLabels';
 import { InMemFileChange, SlimFileChange } from '../../common/file';
+import { disposeAll } from '../../common/lifecycle';
 import Logger from '../../common/logger';
 import { FILE_LIST_LAYOUT, LIST_HORIZONTAL_SCROLLING, PR_SETTINGS_NAMESPACE, PULL_REQUEST_AVATAR_DISPLAY, PullRequestAvatarDisplay, SHOW_PULL_REQUEST_NUMBER_IN_TREE, WORKBENCH } from '../../common/settingKeys';
 import { createPRNodeUri, DataUri, fromPRUri, Schemes } from '../../common/uri';
+import { formatError } from '../../common/utils';
 import { FolderRepositoryManager } from '../../github/folderRepositoryManager';
 import { CopilotWorkingStatus } from '../../github/githubRepository';
 import { GithubItemStateEnum } from '../../github/interface';
 import { IResolvedPullRequestModel, PullRequestModel } from '../../github/pullRequestModel';
 import { isStackablePullRequest } from '../../github/pullRequestStack';
 import { InMemFileChangeModel, RemoteFileChangeModel } from '../fileChangeModel';
-import { getInMemPRFileSystemProvider, provideDocumentContentForChangeModel } from '../inMemPRContentProvider';
+import { getInMemPRFileSystemProvider, providePullRequestDocument } from '../inMemPRContentProvider';
 import { getIconForeground, getListErrorForeground, getListWarningForeground, getNotebookStatusSuccessIconForeground } from '../theme';
 import { DirectoryTreeNode } from './directoryTreeNode';
 import { InMemFileChangeNode, RemoteFileChangeNode } from './fileChangeNode';
@@ -85,7 +87,7 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 			if (!this._inMemPRContentProvider) {
 				this._inMemPRContentProvider = getInMemPRFileSystemProvider()?.registerTextDocumentContentProvider(
 					this.pullRequestModel.number,
-					this.provideDocumentContent.bind(this),
+					uri => providePullRequestDocument(this._folderReposManager, this.pullRequestModel, uri),
 				);
 				if (this._inMemPRContentProvider) {
 					this._register(this._inMemPRContentProvider);
@@ -111,10 +113,6 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 				result.push(...this._fileChanges);
 			}
 
-			if (this.pullRequestModel.showChangesSinceReview !== undefined) {
-				this.reopenNewPrDiffs(this.pullRequestModel);
-			}
-
 			this._children = result;
 
 			// Kick off review thread initialization but don't await it.
@@ -131,22 +129,39 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 	}
 
 	protected registerSinceReviewChange() {
-		this._register(this.pullRequestModel.onDidChangeChangesSinceReview(_ => {
+		this._register(this.pullRequestModel.onDidChangeChangesSinceReview(({ selected }) => {
 			this.refresh(this);
+			// Only a node that was expanded lists the files of the range.
+			if (selected && this._fileChanges) {
+				void this.openSelectedRange();
+			}
 		}));
 	}
 
-	public async reopenNewPrDiffs(pullRequest: PullRequestModel) {
+	/**
+	 * Shows the range that the user just selected. Editors must not be opened or replaced for any other reason: the documents
+	 * that are open show later commits by themselves.
+	 */
+	private async openSelectedRange(): Promise<void> {
+		try {
+			const fileChanges = await this.resolveFileChangeNodes();
+			this.reopenNewPrDiffs(this.pullRequestModel, fileChanges);
+			disposeAll(fileChanges);
+		} catch (e) {
+			Logger.error(`Error opening the selected range: ${formatError(e)}`, PRNode.ID);
+		}
+	}
+
+	private reopenNewPrDiffs(pullRequest: PullRequestModel, fileChanges: readonly (RemoteFileChangeNode | InMemFileChangeNode)[]): void {
 		let hasOpenDiff: boolean = false;
 		vscode.window.tabGroups.all.map(tabGroup => {
 			tabGroup.tabs.map(tab => {
 				if (
 					tab.input instanceof vscode.TabInputTextDiff &&
 					tab.input.original.scheme === Schemes.Pr &&
-					tab.input.modified.scheme === Schemes.Pr &&
-					this._fileChanges
+					tab.input.modified.scheme === Schemes.Pr
 				) {
-					for (const localChange of this._fileChanges) {
+					for (const localChange of fileChanges) {
 
 						const originalParams = fromPRUri(tab.input.original);
 						const modifiedParams = fromPRUri(tab.input.modified);
@@ -165,8 +180,8 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 				}
 			});
 		});
-		if (pullRequest.diffRange.preset !== 'all' && !hasOpenDiff && this._fileChanges && this._fileChanges.length && !pullRequest.isActive) {
-			this._fileChanges[0].openDiff(this._folderReposManager, { preview: true });
+		if (pullRequest.diffRange.preset !== 'all' && !hasOpenDiff && fileChanges.length && !pullRequest.isActive) {
+			fileChanges[0].openDiff(this._folderReposManager, { preview: true });
 		}
 	}
 
@@ -176,7 +191,10 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 			return;
 		}
 
-		await this.pullRequestModel.githubRepository.ensureCommentsController();
+		// Registering right away lets a new node take over the comments of the node that it replaces.
+		if (!this.pullRequestModel.githubRepository.commentsHandler) {
+			await this.pullRequestModel.githubRepository.ensureCommentsController();
+		}
 		this._commentController = this.pullRequestModel.githubRepository.commentsController!;
 
 		this._register(this.pullRequestModel.githubRepository.commentsHandler!.registerCommentingRangeProvider(
@@ -398,35 +416,16 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 				return undefined;
 			}
 
-			const fileChange = (await this.getFileChanges()).find(change => change.changeModel.fileName === params.fileName);
+			const fileChange = (await PullRequestModel.getChangeModels(this._folderReposManager, this.pullRequestModel)).find(change => change.fileName === params.fileName);
 
-			if (!fileChange || fileChange instanceof RemoteFileChangeNode) {
+			if (!fileChange || fileChange instanceof RemoteFileChangeModel) {
 				return undefined;
 			}
 
-			return { ranges: getCommentingRanges(await fileChange.changeModel.diffHunks(), params.isBase, PRNode.ID), enableFileComments: true };
+			return { ranges: getCommentingRanges(await fileChange.diffHunks(), params.isBase, PRNode.ID), enableFileComments: true };
 		}
 
 		return undefined;
-	}
-
-	// #region Document Content Provider
-	private async provideDocumentContent(uri: vscode.Uri): Promise<string | Uint8Array> {
-		const params = fromPRUri(uri);
-		if (!params) {
-			return '';
-		}
-
-		const fileChange = (await this.getFileChanges()).find(
-			contentChange => contentChange.changeModel.fileName === params.fileName,
-		)?.changeModel;
-
-		if (!fileChange) {
-			Logger.appendLine(`Can not find content for document ${uri.toString()}`, 'PR');
-			return '';
-		}
-
-		return provideDocumentContentForChangeModel(this._folderReposManager, this.pullRequestModel, params, fileChange);
 	}
 
 	override dispose(): void {

@@ -223,7 +223,10 @@ export function updateThread(context: vscode.ExtensionContext, vscodeThread: GHP
 		vscodeThread.contextValue += 'outdated';
 	}
 
+	const sameComments = (vscodeThread.comments.length === reviewThread.comments.length) && vscodeThread.comments.every((vscodeComment, index) => vscodeComment.commentId === `${reviewThread.comments[index].id}`);
 	const newResolvedState = isResolvedToResolvedState(reviewThread.isResolved);
+	// A thread that only moved, such as after a push, stays as it is because the user can be writing a reply in it.
+	const updateCollapsibleState = expand !== undefined || isNewlyAdded || !sameComments || vscodeThread.state?.resolved !== newResolvedState;
 	const newApplicabilityState = reviewThread.isOutdated ? vscode.CommentThreadApplicability.Outdated : vscode.CommentThreadApplicability.Current;
 	if ((vscodeThread.state?.resolved !== newResolvedState) || (vscodeThread.state?.applicability !== newApplicabilityState)) {
 		vscodeThread.state = {
@@ -231,11 +234,13 @@ export function updateThread(context: vscode.ExtensionContext, vscodeThread: GHP
 			applicability: newApplicabilityState
 		};
 	}
-	vscodeThread.collapsibleState = getCommentCollapsibleState(reviewThread, expand, currentUser, isNewlyAdded);
+	if (updateCollapsibleState) {
+		vscodeThread.collapsibleState = getCommentCollapsibleState(reviewThread, expand, currentUser, isNewlyAdded);
+	}
 	if (range) {
 		vscodeThread.range = range;
 	}
-	if ((vscodeThread.comments.length === reviewThread.comments.length) && vscodeThread.comments.every((vscodeComment, index) => vscodeComment.commentId === `${reviewThread.comments[index].id}`)) {
+	if (sameComments) {
 		// The comments all still exist. Update them instead of creating new ones. This allows the UI to be more stable.
 		let index = 0;
 		for (const comment of vscodeThread.comments) {

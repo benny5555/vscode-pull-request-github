@@ -37,6 +37,8 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 	private _pendingCommentThreadAdds: GHPRCommentThread[] = [];
 	private _commentHandlerId: string;
 	private _commentThreadCache: { [key: string]: GHPRCommentThread[] } = {};
+	/** The review threads for the commits that the changed documents show, which the documents of the same push share. */
+	private _movedReviewThreads: { commits: string; threads: Promise<IReviewThread[]> } | undefined;
 	private readonly _context: vscode.ExtensionContext;
 	private readonly _githubRepositories: GitHubRepository[];
 
@@ -74,6 +76,8 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 				return this.onDidChangeOpenTabs(e);
 			})
 		);
+
+		this._register(vscode.workspace.onDidChangeTextDocument(e => this.onDidChangeTextDocument(e)));
 
 		this._register(
 			this.pullRequestModel.onDidChangePendingReviewState(newDraftMode => {
@@ -268,6 +272,40 @@ export class PullRequestCommentController extends CommentControllerBase implemen
 			// Delay cleaning closed editors to handle the case where a preview tab is replaced
 			await new Promise(resolve => setTimeout(resolve, 100));
 			await this.cleanClosedPrs();
+		}
+	}
+
+	/**
+	 * An open document changes when it shows the commits of a push, which can move the lines that its threads are on. Moving
+	 * the threads, rather than creating them again, keeps the replies that are being written in them.
+	 */
+	private async onDidChangeTextDocument({ document, contentChanges }: vscode.TextDocumentChangeEvent): Promise<void> {
+		const params = document.uri.scheme === Schemes.Pr && contentChanges.length ? fromPRUri(document.uri) : undefined;
+		if (params?.prNumber !== this.pullRequestModel.number) {
+			return;
+		}
+		const threads = this._commentThreadCache[this.getCommentThreadCacheKey(params.fileName, params.isBase)]
+			?.filter(thread => thread.uri.toString() === document.uri.toString());
+		if (!threads?.length) {
+			return;
+		}
+		const commits = `${this.pullRequestModel.base.sha}..${this.pullRequestModel.head?.sha}`;
+		if (this._movedReviewThreads?.commits !== commits) {
+			this._movedReviewThreads = { commits, threads: this.pullRequestModel.initializeReviewThreadCache() };
+		}
+		try {
+			const reviewThreads = await this._movedReviewThreads.threads;
+			for (const thread of threads) {
+				const reviewThread = reviewThreads.find(({ id }) => id === thread.gitHubThreadId);
+				// Outdated threads no longer have a line. They stay where the editor moved them.
+				if (reviewThread && !reviewThread.isOutdated && reviewThread.subjectType !== SubjectType.FILE) {
+					const endLine = reviewThread.endLine - 1;
+					thread.range = threadRange(reviewThread.startLine - 1, endLine, document.lineAt(endLine).range.end.character);
+				}
+			}
+		} catch (e) {
+			this._movedReviewThreads = undefined;
+			Logger.error(`Failed to move the comment threads of ${params.fileName}: ${formatError(e)}`, PullRequestCommentController.ID);
 		}
 	}
 
