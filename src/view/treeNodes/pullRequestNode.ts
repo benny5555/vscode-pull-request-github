@@ -345,18 +345,15 @@ export class PRNode extends TreeNode implements vscode.CommentingRangeProvider2 
 			label += '$(check) ';
 		}
 
-		if (
-			vscode.workspace
-				.getConfiguration(PR_SETTINGS_NAMESPACE)
-				.get<boolean>(SHOW_PULL_REQUEST_NUMBER_IN_TREE, false)
-		) {
-			label += `#${number}: `;
+		let labelTitle = COPILOT_ACCOUNTS[author.login] ? title.replace('[WIP]', '').trimStart() : title;
+		if (vscode.workspace.getConfiguration(PR_SETTINGS_NAMESPACE).get<boolean>(SHOW_PULL_REQUEST_NUMBER_IN_TREE)) {
+			label += `#${number} `;
+			labelTitle = labelTitle.replace(new RegExp(`^\\s*#${number}(?=\\s|:|$):?\\s*`), '');
 		}
 
 		const horizontalScrolling = vscode.workspace.getConfiguration(WORKBENCH).get<boolean>(LIST_HORIZONTAL_SCROLLING, false);
-		let labelTitle = (horizontalScrolling && title.length > 50) ? `${title.substring(0, 50)}...` : title;
-		if (COPILOT_ACCOUNTS[author.login]) {
-			labelTitle = labelTitle.replace('[WIP]', '');
+		if (horizontalScrolling && labelTitle.length > 50) {
+			labelTitle = `${labelTitle.substring(0, 50)}...`;
 		}
 		// Escape any $(...) syntax to avoid rendering PR titles as icons.
 		label += labelTitle.replace(/\$\([a-zA-Z0-9~-]+\)/g, '\\$&');

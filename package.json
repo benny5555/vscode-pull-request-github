@@ -935,7 +935,7 @@
 				},
 				"githubPullRequests.showPullRequestNumberInTree": {
 					"type": "boolean",
-					"default": false,
+					"default": true,
 					"description": "%githubPullRequests.showPullRequestNumberInTree.description%"
 				},
 				"githubPullRequests.pullRequestAvatarDisplay": {

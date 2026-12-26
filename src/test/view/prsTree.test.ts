@@ -1196,7 +1196,7 @@ describe('GitHub Pull Requests view', function () {
 						r.pullRequest(p => {
 							p.databaseId(2222);
 							p.number(2222);
-							p.title('one');
+							p.title('#2222 one');
 							p.author(a => a.login('you').avatarUrl('https://githubusercontent.com/you.jpg'));
 							p.baseRef!(b => b.repository(br => br.url('https://github.com/aaa/bbb')));
 							p.baseRepository(r => r.url('https://github.com/aaa/bbb'));
@@ -1246,7 +1246,7 @@ describe('GitHub Pull Requests view', function () {
 
 			const label0 = (localItem0.label as vscode.TreeItemLabel2).label;
 			assert.ok(label0 instanceof vscode.MarkdownString);
-			assert.equal(label0.value, 'zero');
+			assert.equal(label0.value, '#1111 zero');
 			assert.strictEqual(localItem0.tooltip, undefined);
 			assert.strictEqual(localItem0.description, 'by @me');
 			assert.strictEqual(localItem0.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
@@ -1255,7 +1255,7 @@ describe('GitHub Pull Requests view', function () {
 
 			const label1 = (localItem1.label as vscode.TreeItemLabel2).label;
 			assert.ok(label1 instanceof vscode.MarkdownString);
-			assert.equal(label1.value, '$(check) one');
+			assert.equal(label1.value, '$(check) #2222 one');
 			assert.strictEqual(localItem1.tooltip, undefined);
 			assert.strictEqual(localItem1.description, 'by @you');
 			assert.strictEqual(localItem1.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
